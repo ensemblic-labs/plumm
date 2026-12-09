@@ -1,0 +1,107 @@
+# syntax=docker/dockerfile:1
+#
+# PLUMM with its CUDA native backend on OpenMM 8.6.1, plus NVIDIA cuPotential's OpenMM plugin (nv_openmm_plugin)
+# built from source against that OpenMM, to run cuPotential's NonbondedForce / LangevinMiddleIntegrator /
+# MonteCarloBarostat under PLUMM's biases, and openmm-plumed (PLUMED 2.10.2) to run the same inputs with PLUMED.
+#
+#   docker build -f Dockerfile.cupotential -t plumm:cupotential .
+#   docker run --rm -it --gpus all plumm:cupotential
+#
+# How it differs from ./Dockerfile:
+#   - The released plugin packages pin openmm >=8.4,<8.5, and PLUMM needs OpenMM >= 8.5 (mm.PythonForce, used by the
+#     RMSD, frame and switching CVs). The plugin's source (Apache 2.0) is built here against OpenMM 8.6.1 with its own
+#     run_build; only cuPotential's runtime library (libcupo, prebuilt) comes from the release.
+#   - Ubuntu 24.04: the plugin's libraries need glibc >= 2.38.
+#   - CUDA 13.4 (cuPotential's toolkit). The host driver must support CUDA 13.4 (R615+ on GeForce); an older driver
+#     fails in stock OpenMM as well, with CUDA_ERROR_UNSUPPORTED_PTX_VERSION (NVRTC 13.4 PTX).
+#
+# cuPotential's runtime (libcupo*.so) is NVIDIA proprietary software under its own licence (LICENSE-cupo.txt in the
+# NVIDIA/cuPotential repository): keep images built from this file in private registries.
+
+FROM mambaorg/micromamba:2.3.3-ubuntu24.04
+
+ARG CUPOTENTIAL_TAG=v0.3.5
+ARG INSTALL_MPI=1
+# openmm-plumed (OpenMM + PLUMED) on PLUMED 2.10.2 with MPI; needs INSTALL_MPI=1
+ARG INSTALL_OPENMM_PLUMED=1
+ARG PLUMED_VERSION=2.10.2
+ARG MAMBA_DOCKERFILE_ACTIVATE=1
+
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl git less procps \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /workspace /opt/plumed /opt/openmm-plumed \
+    && chown "$MAMBA_USER:$MAMBA_USER" /workspace /opt/plumed /opt/openmm-plumed \
+    && echo 'export PATH="/opt/conda/bin:$PATH"' > /etc/profile.d/conda-path.sh \
+    && ln -s /opt/conda /opt/openmm  # the plugin's run_build looks for OpenMM at /opt/openmm
+USER $MAMBA_USER
+
+RUN micromamba install -y -n base -c conda-forge --override-channels \
+        python=3.12 openmm=8.6.1 cuda-version=13.4 \
+        numpy scipy pip pytest "cmake>=3.21" "scikit-build-core>=0.10" setuptools wheel swig \
+        cuda-nvcc cuda-cudart-dev cuda-nvrtc-dev libcufft-dev libnvjitlink-dev cxx-compiler make \
+        $( [ "$INSTALL_MPI" = 1 ] && echo mpich "mpi4py>=4" ) \
+        $( [ "$INSTALL_OPENMM_PLUMED" = 1 ] && echo libboost-devel gsl ) \
+    && pip install --no-cache-dir cvpack==0.13.0 \
+    && micromamba clean -a -y
+
+# PLUMED as in Dockerfile.gromacs-plumed (MPI, every module, boost serialization), with the environment's MPICH and
+# compilers; its libraries find the environment's (boost, GSL) by rpath.
+RUN if [ "$INSTALL_OPENMM_PLUMED" = 1 ]; then \
+        cd /tmp \
+        && curl -sSLO "https://github.com/plumed/plumed2/releases/download/v${PLUMED_VERSION}/plumed-${PLUMED_VERSION}.tgz" \
+        && tar -xzf "plumed-${PLUMED_VERSION}.tgz" && cd "plumed-${PLUMED_VERSION}" \
+        && ./configure --prefix=/opt/plumed --enable-mpi --enable-modules=all --enable-boost_serialization \
+            CXX=mpicxx CC=mpicc CPPFLAGS="-I/opt/conda/include" \
+            LDFLAGS="-L/opt/conda/lib -Wl,-rpath,/opt/conda/lib" > /tmp/plumed-configure.log \
+        && make -j"$(nproc)" > /tmp/plumed-make.log 2>&1 && make install > /dev/null \
+        && cd / && rm -rf /tmp/plumed-*; \
+    fi
+
+# cuPotential's OpenMM plugin from source; fetch_cupo puts the release's prebuilt runtime into the clone's build/.
+# CUDA_ARCHITECTURES: those of v0.3.5's runtime (its tarball's name); run_build's own detection needs cuobjdump.
+# docker/cupotential/*.patch change the plugin's source (Apache 2.0), never the runtime: see docker/cupotential/README.md.
+COPY --chown=$MAMBA_USER:$MAMBA_USER docker/cupotential/ /tmp/cupotential-patches/
+RUN git clone --depth 1 --branch "$CUPOTENTIAL_TAG" https://github.com/NVIDIA/cuPotential.git /tmp/cupotential \
+    && cd /tmp/cupotential && for p in /tmp/cupotential-patches/*.patch; do git apply -v "$p"; done \
+    && cd /tmp/cupotential/plugins/openmm \
+    && CUDA_ARCHITECTURES="75;80;86;89;90;100;103;120" bash run_build \
+    && pip install --no-build-isolation --no-deps --no-cache-dir . \
+    && cd / && rm -rf /tmp/cupotential
+
+COPY --chown=$MAMBA_USER:$MAMBA_USER . /opt/plumm
+WORKDIR /opt/plumm
+RUN pip install --no-build-isolation --no-deps . -Cbuild-dir=/tmp/plumm-build \
+    && rm -rf /tmp/plumm-build \
+    && python - <<'EOF'
+# Fail the build if the native backend or its CUDA kernels were not built, or either package does not import.
+import openmm
+import nv_openmm_plugin as nv
+from plumm import native
+directory = native._library_directory()
+missing = [n for n in ("libPlummNative.so", "libPlummNativeReference.so", "libPlummNativeCUDA.so")
+           if not (directory/n).exists()]
+assert not missing, f"native libraries missing from {directory}: {missing}"
+print("PLUMM native backend:", directory, "OpenMM", openmm.__version__, "nv_openmm_plugin", nv.__file__)
+EOF
+
+# OpenMM + PLUMED, built against the environment's OpenMM and the PLUMED above.
+RUN if [ "$INSTALL_OPENMM_PLUMED" = 1 ]; then \
+        PATH=/opt/plumed/bin:$PATH scripts/build/build_openmm_plumed.sh /opt/openmm-plumed /opt/plumed \
+        && rm -rf /opt/openmm-plumed/build /opt/openmm-plumed/openmm-plumed \
+        && PYTHONPATH=/opt/openmm-plumed/install/python LD_LIBRARY_PATH=/opt/openmm-plumed/install/lib:/opt/plumed/lib \
+           python -c "import openmmplumed; print('openmm-plumed', openmmplumed.__file__)" \
+        && LD_LIBRARY_PATH=/opt/plumed/lib /opt/plumed/bin/plumed info --version; \
+    fi
+
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    PYTHONUNBUFFERED=1 \
+    PATH=/opt/plumed/bin:$PATH \
+    PLUMED_KERNEL=/opt/plumed/lib/libplumedKernel.so \
+    PLUMED_ROOT=/opt/plumed/lib/plumed \
+    PYTHONPATH=/opt/openmm-plumed/install/python \
+    LD_LIBRARY_PATH=/opt/openmm-plumed/install/lib:/opt/plumed/lib
+WORKDIR /workspace
+CMD ["/bin/bash"]

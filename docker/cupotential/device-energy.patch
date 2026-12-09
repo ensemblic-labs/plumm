@@ -1,0 +1,74 @@
+diff -ruN a/plugins/openmm/cpp/platforms/cuda/src/nonbonded/CudaNonbondedKernels.cu b/plugins/openmm/cpp/platforms/cuda/src/nonbonded/CudaNonbondedKernels.cu
+--- a/plugins/openmm/cpp/platforms/cuda/src/nonbonded/CudaNonbondedKernels.cu
++++ b/plugins/openmm/cpp/platforms/cuda/src/nonbonded/CudaNonbondedKernels.cu
+@@ -1287,7 +1287,11 @@
+     if (!energy_pending_)
+         return 0.0;
+     energy_pending_ = false;
+-    double energy = readEnergy();
++    // PLUMM patch: by default the GPU energy goes into OpenMM's energy buffer on the device, as OpenMM's own forces
++    // do, and only the host-side corrections are returned. The total is the same; a force evaluation that asks for
++    // the energy does not wait for the GPU here, so one that reduces the buffer on the device (PLUMM's
++    // OPES_EXPANDED) stays asynchronous. CUPO_PLUGIN_DEVICE_ENERGY=0 selects the host readback.
++    double energy = deviceEnergy() ? (addEnergyToBuffer(), 0.0) : readEnergy();
+     const double volume = cupo_box_volume(h_box_);
+     if (model_->latticeSum)
+         energy += model_->latticeSum->correctionEnergy(volume);
+@@ -1653,6 +1657,45 @@
+     NV_CUDA_CHECK(cudaGraphLaunch(slot.exec, ws));
+ }
+ 
++namespace {
++template <class T>
++__global__ void nvAddEnergySlots(T* buffer, const double* slots, int withKspace, int withDispersion)
++{
++    double sum = slots[0];
++    if (withKspace) sum += slots[1];
++    if (withDispersion) sum += slots[2];
++    atomicAdd(buffer, (T) sum);  // another producer (cuPo bonded) may add to element 0 from a side stream
++}
++}  // namespace
++
++bool CudaCalcNonbondedForce::deviceEnergy()
++{
++    static const bool enabled = [] {
++        const char* value = std::getenv("CUPO_PLUGIN_DEVICE_ENERGY");
++        if (value && std::string(value) != "0" && std::string(value) != "1")
++            throw OpenMM::OpenMMException("CUPO_PLUGIN_DEVICE_ENERGY must be 0 or 1");
++        return !value || std::string(value) == "1";
++    }();
++    return enabled;
++}
++
++// The same slots as readEnergy, summed on OpenMM's stream (which the producers have joined) into element 0 of the
++// energy buffer, which OpenMM clears at the start of each force evaluation and reduces at its end.
++void CudaCalcNonbondedForce::addEnergyToBuffer()
++{
++    auto& cu = static_cast<OpenMM::CudaContext&>(cc_);
++    const auto stream = reinterpret_cast<cudaStream_t>(cu.getCurrentStream());
++    auto& buffer = cu.getEnergyBuffer();
++    const int withKspace = kspace_ ? 1 : 0, withDispersion = dispersion_kspace_ ? 1 : 0;
++    if (buffer.getElementSize() == sizeof(double))
++        nvAddEnergySlots<double><<<1, 1, 0, stream>>>(reinterpret_cast<double*>(buffer.getDevicePointer()),
++                                                      d_energy_, withKspace, withDispersion);
++    else
++        nvAddEnergySlots<float><<<1, 1, 0, stream>>>(reinterpret_cast<float*>(buffer.getDevicePointer()),
++                                                     d_energy_, withKspace, withDispersion);
++    NV_CUDA_CHECK(cudaGetLastError());
++}
++
+ double CudaCalcNonbondedForce::readEnergy()
+ {
+     // Both eager dispatch and graph post-computation join the producers onto
+diff -ruN a/plugins/openmm/cpp/platforms/cuda/src/nonbonded/CudaNonbondedKernels.hpp b/plugins/openmm/cpp/platforms/cuda/src/nonbonded/CudaNonbondedKernels.hpp
+--- a/plugins/openmm/cpp/platforms/cuda/src/nonbonded/CudaNonbondedKernels.hpp
++++ b/plugins/openmm/cpp/platforms/cuda/src/nonbonded/CudaNonbondedKernels.hpp
+@@ -139,6 +139,8 @@
+     void endCaptureAndInstantiate(GraphSlot& slot, bool computeEnergy, bool computeForces,
+                                   cudaStream_t ws);
+     double readEnergy();
++    static bool deviceEnergy();
++    void addEnergyToBuffer();
+ 
+     // ---- atom reorder / parameter update ----
+     void reorderHostData(const int* atomIndex, int natoms);

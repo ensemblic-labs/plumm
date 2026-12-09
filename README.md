@@ -32,6 +32,8 @@ pip install --no-build-isolation -e .  # also builds the native CUDA/CPU backend
 
 Or in a container: `docker build -t plumm .` (see the [Dockerfile](Dockerfile) for GPU hosts). Without the CUDA
 toolkit, only the CPU kernels are built; see [the native backend](docs/native.md#build).
+[`Dockerfile.cupotential`](Dockerfile.cupotential) adds NVIDIA cuPotential's OpenMM plugin; see
+[the native backend](docs/native.md#with-nvidia-cupotential).
 
 ## Quick start
 

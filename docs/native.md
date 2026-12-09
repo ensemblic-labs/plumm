@@ -76,6 +76,32 @@ cmake -S native -B build/native && cmake --build build/native -j && cmake --inst
 `plumm.native.describe(force)` returns a CV bias force's CVs, tracking settings
 and grid, parsed from its XML.
 
+### With NVIDIA cuPotential
+
+[`Dockerfile.cupotential`](../Dockerfile.cupotential) builds PLUMM with
+[NVIDIA cuPotential](https://github.com/NVIDIA/cuPotential)'s OpenMM plugin (`nv_openmm_plugin`), so that
+cuPotential's `NonbondedForce`, `LangevinMiddleIntegrator` and `MonteCarloBarostat` can run under PLUMM's biases.
+The plugin's released packages pin an OpenMM older than PLUMM needs, so the image builds the plugin's source
+(Apache 2.0) against OpenMM 8.6.1 and takes only cuPotential's prebuilt runtime library from the release. That
+runtime is NVIDIA proprietary software under its own licence: keep images built from this file in private
+registries. The image needs a host driver that supports CUDA 13.4.
+
+```bash
+docker build -f Dockerfile.cupotential -t plumm:cupotential .
+docker run --rm -it --gpus all plumm:cupotential
+```
+
+The build applies the patches in [`docker/cupotential/`](../docker/cupotential/README.md) to the plugin's source.
+`device-energy.patch` makes cuPotential's `NonbondedForce` add its energy to OpenMM's energy buffer on the device,
+as OpenMM's own forces do, instead of returning it as a host value; `CUPO_PLUGIN_DEVICE_ENERGY=0` selects the host
+readback.
+
+With `OPESExpanded`, a plugin barostat stays in the System it drives, outside the expanded bias's energy evaluation.
+Under a barostat, cuPotential's `NonbondedForce` needs an explicit box safety factor (for example
+`nv.NonbondedForce(force, nv.NonbondedForce.DefaultNPTBoxSafety)`), since the expanded bias evaluates it in a
+Context without one; `OPESExpanded` refuses the automatic factor. `tests/test_cupotential.py` covers both and runs
+when the plugin loads (`PLUMM_TEST_CUPOTENTIAL=1` requires it).
+
 ## Use
 
 ```python

@@ -1,0 +1,21 @@
+name: plumm
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12
+  - openmm=8.6.1
+  - cuda-version=13.1
+  - numpy
+  - scipy
+  - pip
+  - pytest
+  # Build tools for the native backend (compiled during `pip install`).
+  - cmake>=3.21
+  - scikit-build-core>=0.10
+  - pip:
+      - cvpack==0.13.0
+# For plumm.from_pdb (docs/prepare.md), add: pdbfixer openmmforcefields openff-toolkit-base openff-nagl rdkit propka
+# Then, inside the activated environment:
+#   pip install --no-build-isolation -e .
+# (no build isolation, so the build sees this environment's OpenMM headers).

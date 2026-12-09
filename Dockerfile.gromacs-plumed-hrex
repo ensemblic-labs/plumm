@@ -1,0 +1,95 @@
+# syntax=docker/dockerfile:1
+#
+# GROMACS 2024.3 + PLUMED 2.10 with Hamiltonian replica exchange (mdrun -hrex), on the GPU: the reference engine for
+# OneOPES and OneOPES_MultiCV (a PLUMED input per replica, ENERGY for the multithermal biases). 2024.3 is the last
+# GROMACS release whose PLUMED patch has -hrex (2025 and later use the native interface without it, and the PLUMED
+# patch aborts replica-exchange runs there that have a non-zero bias). It needs CUDA 12 (it does not build with 13), so
+# this is a separate image from Dockerfile.gromacs-plumed (GROMACS 2026.4, CUDA 13.1, PLUMM) and has no PLUMM.
+#
+#   docker build -f Dockerfile.gromacs-plumed-hrex -t gmx-plumed-hrex:cuda12 .
+#   docker build -f Dockerfile.gromacs-plumed-hrex -t gmx-plumed-hrex:cuda12 --build-arg CUDA_ARCHS="89" .
+#   docker run --rm -it --gpus all -v "$PWD/outputs":/workspace/outputs gmx-plumed-hrex:cuda12
+#
+# Run replicas as, one MPI rank per replica sharing the GPU (CUDA MPS helps):
+#   mpirun -np 8 gmx_mpi mdrun -multidir 0 1 2 3 4 5 6 7 -s prd.tpr -plumed plumed.dat -hrex -replex 10000 \
+#       -nb gpu -pme gpu -bonded gpu -update gpu -ntomp 1
+# The -hrex patch needs nstcalcenergy = 1 and nstlist = 1 in the .mdp (it uses the previous step's workload, so the
+# exchange energy is stale or zero otherwise). PLUMED_KERNEL is set; PLUMED is loaded at run time.
+#
+# GROMACS is compiled for the CUDA architectures in CUDA_ARCHS (75 GTX 1650, 86 RTX 30, 89 L4/RTX 40) and for AVX2
+# (SIMD); use AVX_512 on hosts that have it. The host needs an NVIDIA driver for CUDA 12.6 or later (any driver that
+# supports 13.x does) and the NVIDIA Container Toolkit. Building takes about half an hour on 8 cores.
+
+ARG CUDA_VERSION=12.6.3
+
+# ---------------------------------------------------------------------------------------------------------------
+FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu22.04 AS build
+
+ARG PLUMED_VERSION=2.10.2
+ARG GROMACS_VERSION=2024.3
+ARG GROMACS_MD5=2eb4cd478cc5178fc9f67d66fcf48ed6
+ARG GROMACS_PATCH=gromacs-2024.3
+ARG CUDA_ARCHS="75;86;89"
+ARG SIMD=AVX2_256
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential cmake curl ca-certificates patch python3 mpich libmpich-dev libboost-serialization-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# PLUMED with MPI and every module (2.10.2 handles GROMACS' mixed-precision potential energies).
+RUN cd /tmp \
+    && curl -sSLO "https://github.com/plumed/plumed2/releases/download/v${PLUMED_VERSION}/plumed-${PLUMED_VERSION}.tgz" \
+    && tar -xzf "plumed-${PLUMED_VERSION}.tgz" \
+    && cd "plumed-${PLUMED_VERSION}" \
+    && ./configure --prefix=/opt/plumed --enable-mpi --enable-modules=all --enable-boost_serialization \
+        CXX=mpicxx CC=mpicc \
+    && make -j"$(nproc)" && make install \
+    && cd / && rm -rf /tmp/plumed-*
+
+ENV PATH=/opt/plumed/bin:$PATH \
+    LD_LIBRARY_PATH=/opt/plumed/lib
+
+# GROMACS patched in runtime mode: the patch adds mdrun -hrex, and PLUMED is loaded from PLUMED_KERNEL.
+RUN cd /tmp \
+    && curl -sSLO "https://ftp.gromacs.org/gromacs/gromacs-${GROMACS_VERSION}.tar.gz" \
+    && echo "${GROMACS_MD5}  gromacs-${GROMACS_VERSION}.tar.gz" | md5sum -c - \
+    && mkdir src && tar -xzf "gromacs-${GROMACS_VERSION}.tar.gz" -C src --strip-components=1 \
+    && cd src && plumed patch -p -e "${GROMACS_PATCH}" -m runtime \
+    && cmake -S . -B build \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/gromacs \
+        -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DMPI_C_COMPILER=mpicc -DMPI_CXX_COMPILER=mpicxx \
+        -DGMX_MPI=ON -DGMX_THREAD_MPI=OFF -DGMX_OPENMP=ON -DGMX_GPU=CUDA -DGMX_CUDA_TARGET_SM="${CUDA_ARCHS}" \
+        -DGMX_SIMD="${SIMD}" -DGMX_BUILD_OWN_FFTW=ON -DGMXAPI=OFF -DGMX_INSTALL_NBLIB_API=OFF \
+        -DBUILD_TESTING=OFF -DREGRESSIONTEST_DOWNLOAD=OFF \
+    && cmake --build build --parallel "$(nproc)" && cmake --install build \
+    && cd / && rm -rf /tmp/src /tmp/gromacs-*
+
+# ---------------------------------------------------------------------------------------------------------------
+# The same Ubuntu release as the build stage, so its MPICH, hwloc and Boost serve as they are; the CUDA runtime image
+# has cuFFT.
+FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu22.04
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        mpich libgomp1 libboost-serialization1.74.0 less procps ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /workspace
+
+COPY --from=build /opt/plumed /opt/plumed
+COPY --from=build /opt/gromacs /opt/gromacs
+
+ENV PATH=/opt/gromacs/bin:/opt/plumed/bin:$PATH \
+    PLUMED_KERNEL=/opt/plumed/lib/libplumedKernel.so \
+    LD_LIBRARY_PATH=/opt/plumed/lib \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+# Fail the build if GROMACS or PLUMED cannot load, or if the patch lacks -hrex.
+RUN gmx_mpi --version | grep -E "GROMACS version|GPU support: +CUDA" \
+    && plumed info --version \
+    && gmx_mpi mdrun -h 2>&1 | grep -c "hrex" \
+    && ! ldd /opt/gromacs/bin/gmx_mpi | grep "not found"
+
+WORKDIR /workspace
+CMD ["/bin/bash"]

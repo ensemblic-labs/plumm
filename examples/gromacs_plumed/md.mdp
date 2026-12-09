@@ -1,0 +1,15 @@
+; Langevin dynamics at 300 K, 2 fs, bonds to hydrogen constrained, PME with 1 nm cut-offs, constant volume.
+integrator   = sd
+dt           = 0.002
+nsteps       = 250000
+ref_t        = 300
+tau_t        = 1.0
+constraints  = h-bonds
+coulombtype  = PME
+rcoulomb     = 1.0
+rvdw         = 1.0
+DispCorr     = EnerPres
+pcoupl       = no
+gen_vel      = yes
+gen_temp     = 300
+gen_seed     = 1234

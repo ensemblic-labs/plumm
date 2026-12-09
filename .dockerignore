@@ -1,0 +1,12 @@
+# Simulation products, local builds and caches stay out of the image (outputs/ alone is gigabytes).
+.git
+outputs/
+validation/
+build/
+dist/
+src/plumm/_native/
+**/__pycache__/
+**/*.so
+.pytest_cache/
+*.egg-info/
+.conda/

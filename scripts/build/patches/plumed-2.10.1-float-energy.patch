@@ -1,0 +1,67 @@
+--- a/src/core/DataPassingObject.h
++++ b/src/core/DataPassingObject.h
+@@ -44,9 +44,15 @@
+ /// The backup value of the quantity (used if the value is passed directly)
+   bool hasbackup;
+   double bvalue;
++/// Whether a float scalar is rounded to 6 significant digits (backported from PLUMED master)
++  bool roundToBaseTen;
+ public:
++/// Round float scalars written by the user in base ten (the timestep)
++  void setRoundToBaseTen( const bool& r ) {
++    roundToBaseTen=r;
++  }
+   static std::unique_ptr<DataPassingObject> create(unsigned n);
+-  explicit DataPassingObject() : start(0), stride(1), unit(1), funit(1), hasbackup(false), bvalue(0) {}
++  explicit DataPassingObject() : start(0), stride(1), unit(1), funit(1), hasbackup(false), bvalue(0), roundToBaseTen(false) {}
+   /// Virtual destructor, just to allow inheritance.
+   virtual ~DataPassingObject() {}
+ /// Convert what comes from the MD code to a double
+--- a/src/core/DataPassingObject.cpp
++++ b/src/core/DataPassingObject.cpp
+@@ -101,8 +101,12 @@
+   // The following is to avoid extra digits in case the MD code uses floats
+   // e.g.: float f=0.002 when converted to double becomes 0.002000000094995
+   // To avoid this, we keep only up to 6 significant digits after first one
+-  double magnitude=std::pow(10,std::floor(std::log10(bvalue)));
+-  bvalue = std::round(bvalue/magnitude*1e6)/1e6*magnitude;
++  // Backported from PLUMED master: only for quantities written in base ten (the timestep), and with
++  // fabs, so that negative values such as a float potential energy do not become NaN.
++  if( roundToBaseTen && bvalue != 0.0 ) {
++    double magnitude=std::pow(10,std::floor(std::log10(std::fabs(bvalue))));
++    bvalue = std::round(bvalue/magnitude*1e6)/1e6*magnitude;
++  }
+ }
+ 
+ template <class T>
+--- a/src/core/ActionToPutData.cpp
++++ b/src/core/ActionToPutData.cpp
+@@ -48,6 +48,7 @@
+   keys.addFlag("CONSTANT",false,"does this quantity not depend on time");
+   keys.addFlag("FROM_DOMAINS",false,"is this quantity passed through the domain decomposition object");
+   keys.addFlag("MUTABLE",false,"can plumed change the value of the pointer that is passed from the MD code");
++  keys.addFlag("ROUND_TO_BASE_TEN",false,"round a float value to 6 significant digits, as the timestep written by the user in base ten");
+   keys.setValueDescription("the data that was passed from the MD code");
+ }
+ 
+@@ -97,6 +98,9 @@
+     }
+     parseFlag("FROM_DOMAINS",from_domains);
+     parseFlag("MUTABLE",resetable);
++    bool round_to_base_ten=false;
++    parseFlag("ROUND_TO_BASE_TEN",round_to_base_ten);
++    mydata->setRoundToBaseTen( round_to_base_ten );
+   }
+ }
+ 
+--- a/src/core/PlumedMain.cpp
++++ b/src/core/PlumedMain.cpp
+@@ -731,7 +731,7 @@
+         CHECK_NOTNULL(val,word);
+         ActionToPutData* ts = actionSet.selectWithLabel<ActionToPutData*>("timestep");
+         if( !ts ) {
+-          readInputLine("timestep: PUT UNIT=time PERIODIC=NO CONSTANT", true);
++          readInputLine("timestep: PUT UNIT=time PERIODIC=NO CONSTANT ROUND_TO_BASE_TEN", true);
+           ts = actionSet.selectWithLabel<ActionToPutData*>("timestep");
+         }
+         if( !ts->setValuePointer("timestep", val ) ) {

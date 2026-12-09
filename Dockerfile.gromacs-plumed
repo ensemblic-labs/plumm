@@ -1,0 +1,166 @@
+# syntax=docker/dockerfile:1
+#
+# PLUMM and GROMACS+PLUMED in one image, for benchmarking them against each other on the same GPU. A separate image
+# from the default Dockerfile (which stays PLUMM-only); it does not need that image.
+#
+#   docker build -f Dockerfile.gromacs-plumed -t plumm-gmx:cuda .
+#   docker build -f Dockerfile.gromacs-plumed -t plumm-gmx:cuda --build-arg CUDA_ARCHS="89" .   # one GPU generation
+#   docker run --rm -it --gpus all -v "$PWD/outputs":/workspace/outputs plumm-gmx:cuda
+#
+# Inside:
+#   PLUMM            python (OpenMM 8.6.1 on CUDA 13.1, the native backend), as in the default image
+#   GROMACS 2026.4   gmx_mpi, CUDA 13.1, MPI, mixed precision, with PLUMED's patched native interface (-plumed; multiple
+#                    walkers, ENERGY and so OPES multithermal)
+#   PLUMED 2.10.2    with MPI and every module, PLUMED_KERNEL set
+#   openmm-plumed    OpenMM + PLUMED, the third engine (INSTALL_OPENMM_PLUMED=0 to skip)
+#
+# Run GROMACS as: mpirun -np N gmx_mpi mdrun [-multidir d0 d1 ...] -plumed plumed.dat -nb gpu -pme gpu ...
+# GROMACS 2025 and later have no mdrun -hrex, and the PLUMED patch aborts a replica-exchange run whose PLUMED bias is
+# non-zero, so this image cannot run OneOPES' Hamiltonian exchange in GROMACS: build 2024.3 (scripts/build/
+# build_gromacs_plumed_hrex.sh, CUDA 12) for that. Single simulations and independent multi-simulations are fine.
+# Its libraries and PLUMED's are rebuilt to use the environment's MPICH (conda), the same one as PLUMM's mpirun.
+#
+# GROMACS is compiled for the CUDA architectures in CUDA_ARCHS (75 GTX 1650, 86 RTX 30, 89 L4/RTX 40) and for AVX2
+# (SIMD), which every recent x86 host runs; use AVX_512 on hosts that have it for a slightly faster CPU side.
+# -fno-lto: GROMACS 2026 with CUDA 13 fails to link under GCC's LTO (duplicate fatbinData symbols). Building takes about half an
+# hour on 8 cores.
+
+ARG CUDA_BUILD_IMAGE=nvidia/cuda:13.1.0-devel-ubuntu22.04
+
+# ---------------------------------------------------------------------------------------------------------------
+FROM ${CUDA_BUILD_IMAGE} AS gromacs-plumed
+
+ARG PLUMED_VERSION=2.10.2
+ARG GROMACS_VERSION=2026.4
+ARG GROMACS_MD5=fbe7d5071dee17e3f448502b1fd30d55
+# PLUMED's patch for the GROMACS release series (it covers every 2026.x)
+ARG GROMACS_PATCH=gromacs-2026.0
+ARG CUDA_ARCHS="75;86;89"
+ARG SIMD=AVX2_256
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential curl ca-certificates patch python3 python3-pip mpich libmpich-dev libboost-serialization-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip3 install --no-cache-dir "cmake>=3.28"  # GROMACS 2026 wants a newer CMake than Ubuntu 22.04's
+
+# PLUMED 2.10.2 handles GROMACS' mixed-precision (float) potential energies; 2.10.1 turns negative ones into NaN.
+RUN cd /tmp \
+    && curl -sSLO "https://github.com/plumed/plumed2/releases/download/v${PLUMED_VERSION}/plumed-${PLUMED_VERSION}.tgz" \
+    && tar -xzf "plumed-${PLUMED_VERSION}.tgz" \
+    && cd "plumed-${PLUMED_VERSION}" \
+    && ./configure --prefix=/opt/plumed --enable-mpi --enable-modules=all --enable-boost_serialization \
+        CXX=mpicxx CC=mpicc \
+    && make -j"$(nproc)" && make install \
+    && cp -L /usr/lib/x86_64-linux-gnu/libboost_serialization.so.* /opt/plumed/lib/ \
+    && cd / && rm -rf /tmp/plumed-*
+
+ENV PATH=/opt/plumed/bin:$PATH \
+    LD_LIBRARY_PATH=/opt/plumed/lib
+
+# GROMACS with PLUMED's patch for its native interface; PLUMED is loaded from PLUMED_KERNEL.
+RUN cd /tmp \
+    && curl -sSLO "https://ftp.gromacs.org/gromacs/gromacs-${GROMACS_VERSION}.tar.gz" \
+    && echo "${GROMACS_MD5}  gromacs-${GROMACS_VERSION}.tar.gz" | md5sum -c - \
+    && mkdir src && tar -xzf "gromacs-${GROMACS_VERSION}.tar.gz" -C src --strip-components=1 \
+    && cd src && plumed patch -p -e "${GROMACS_PATCH}" \
+    && cmake -S . -B build \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/gromacs \
+        -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DMPI_C_COMPILER=mpicc -DMPI_CXX_COMPILER=mpicxx \
+        -DGMX_MPI=ON -DGMX_THREAD_MPI=OFF -DGMX_OPENMP=ON -DGMX_GPU=CUDA -DGMX_CUDA_ARCHITECTURES="${CUDA_ARCHS}" -DGMX_USE_PLUMED=ON \
+        -DGMX_SIMD="${SIMD}" -DGMX_BUILD_OWN_FFTW=ON -DGMXAPI=OFF -DGMX_INSTALL_NBLIB_API=OFF \
+        -DCMAKE_C_FLAGS=-fno-lto -DCMAKE_CXX_FLAGS=-fno-lto -DCMAKE_CUDA_FLAGS="-Xcompiler -fno-lto" \
+        -DCMAKE_SHARED_LINKER_FLAGS=-fno-lto -DCMAKE_EXE_LINKER_FLAGS=-fno-lto -DBUILD_TESTING=OFF -DREGRESSIONTEST_DOWNLOAD=OFF \
+    && cmake --build build --parallel "$(nproc)" && cmake --install build \
+    # The CUDA libraries GROMACS needs at run time (cuFFT and what it loads); the runtime image has no CUDA toolkit.
+    && for l in $(ldd /opt/gromacs/bin/gmx_mpi | awk '/\/usr\/local\/cuda/ {print $3}'); do cp -L "$l" /opt/gromacs/lib/; done \
+    && cd / && rm -rf /tmp/src /tmp/gromacs-*
+
+# The system libraries GROMACS and PLUMED need that the runtime image (Debian) may lack (hwloc and its dependencies...).
+# glibc, libstdc++ and the MPI libraries are left out: the runtime image has glibc, and conda supplies the others.
+RUN mkdir -p /opt/syslibs \
+    && for b in /opt/gromacs/bin/gmx_mpi /opt/plumed/bin/plumed /opt/plumed/lib/libplumed.so /opt/plumed/lib/libplumedKernel.so; do \
+        ldd "$b" | awk '/=> \/(usr\/)?lib\/x86_64-linux-gnu\// {print $3}'; \
+    done | sort -u \
+    | grep -v -E '/(libc|libm|libdl|libpthread|librt|libresolv|libutil|libnsl|libmpich|libmpicxx|libmpi|libstdc\+\+|libgcc_s|libboost_serialization)\.so' \
+    | xargs -r -I{} cp -L {} /opt/syslibs/
+
+# ---------------------------------------------------------------------------------------------------------------
+FROM mambaorg/micromamba:2.0.5
+
+ARG INSTALL_CLAUDE_CODE=0
+ARG INSTALL_OPENMM_PLUMED=1
+# What plumm.from_pdb needs (off by default here: this image is for benchmarking).
+ARG INSTALL_PREPARE=0
+ARG MAMBA_DOCKERFILE_ACTIVATE=1
+
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git less procps \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /workspace /opt/openmm-plumed && chown "$MAMBA_USER:$MAMBA_USER" /workspace /opt/openmm-plumed \
+    && echo 'export PATH="/opt/conda/bin:/opt/gromacs/bin:/opt/plumed/bin:$PATH"' > /etc/profile.d/conda-path.sh  # login shells reset PATH
+COPY --from=gromacs-plumed --chown=$MAMBA_USER:$MAMBA_USER /opt/plumed /opt/plumed
+COPY --from=gromacs-plumed --chown=$MAMBA_USER:$MAMBA_USER /opt/gromacs /opt/gromacs
+COPY --from=gromacs-plumed --chown=$MAMBA_USER:$MAMBA_USER /opt/syslibs /opt/syslibs
+USER $MAMBA_USER
+
+# The same environment as the default Dockerfile (keep the CUDA version pinned: see there).
+COPY --chown=$MAMBA_USER:$MAMBA_USER environment.yml /tmp/environment.yml
+RUN micromamba install -y -n base -f /tmp/environment.yml \
+    && micromamba install -y -n base -c conda-forge \
+        "cuda-version=$(sed -n 's/^ *- cuda-version=//p' /tmp/environment.yml)" \
+        cuda-nvcc cuda-cudart-dev cxx-compiler make mpich "mpi4py>=4" patchelf \
+        $( [ "$INSTALL_OPENMM_PLUMED" = 1 ] && echo cmake swig ) \
+        $( [ "$INSTALL_CLAUDE_CODE" = 1 ] && echo nodejs=22 ) \
+        $( [ "$INSTALL_PREPARE" = 1 ] && echo pdbfixer openmmforcefields openff-toolkit-base openff-nagl rdkit propka ) \
+    && micromamba clean -a -y
+
+# GROMACS and PLUMED were linked to the build image's MPICH and libstdc++; resolve them in the environment instead
+# (MPICH keeps one ABI), so that mpirun, GROMACS, PLUMED and mpi4py all use the same MPI.
+RUN for f in /opt/gromacs/bin/gmx_mpi /opt/plumed/bin/plumed /opt/plumed/lib/libplumed*.so* ; do \
+        if [ -f "$f" ] && ! [ -L "$f" ]; then patchelf --set-rpath "/opt/conda/lib:$(dirname "$f")/../lib:$(dirname "$f"):/opt/syslibs" "$f"; fi; \
+    done \
+    && for f in /opt/gromacs/lib/*.so*; do \
+        if ! [ -L "$f" ]; then patchelf --set-rpath "/opt/conda/lib:\$ORIGIN:/opt/syslibs" "$f"; fi; \
+    done \
+    && for f in /opt/syslibs/*.so*; do \
+        if ! [ -L "$f" ]; then patchelf --set-rpath "\$ORIGIN" "$f"; fi; \
+    done \
+    # Ubuntu's MPICH calls its library libmpich.so.12 and conda's calls the same ABI libmpi.so.12.
+    && ln -s libmpi.so.12 /opt/conda/lib/libmpich.so.12 \
+    && PLUMED_KERNEL=/opt/plumed/lib/libplumedKernel.so /opt/gromacs/bin/gmx_mpi --version | grep "GROMACS version" \
+    && /opt/plumed/bin/plumed info --version
+
+COPY --chown=$MAMBA_USER:$MAMBA_USER . /opt/plumm
+WORKDIR /opt/plumm
+RUN pip install --no-build-isolation --no-deps . -Cbuild-dir=/tmp/plumm-build \
+    && rm -rf /tmp/plumm-build \
+    && python - <<'EOF'
+# Fail the build if the native backend or its CUDA kernels were not built (CMake only warns).
+from plumm import native
+directory = native._library_directory()
+missing = [n for n in ("libPlummNative.so", "libPlummNativeReference.so", "libPlummNativeCUDA.so")
+           if not (directory/n).exists()]
+assert not missing, f"native libraries missing from {directory}: {missing}"
+print("PLUMM native backend:", directory)
+EOF
+
+# OpenMM + PLUMED, built against the environment's OpenMM and the PLUMED above.
+RUN if [ "$INSTALL_OPENMM_PLUMED" = 1 ]; then \
+        PATH=/opt/plumed/bin:$PATH scripts/build/build_openmm_plumed.sh /opt/openmm-plumed /opt/plumed \
+        && rm -rf /opt/openmm-plumed/build /opt/openmm-plumed/openmm-plumed; \
+    fi
+
+RUN if [ "$INSTALL_CLAUDE_CODE" = 1 ]; then npm install -g @anthropic-ai/claude-code && npm cache clean --force; fi
+
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    PYTHONUNBUFFERED=1 \
+    PATH=/opt/gromacs/bin:/opt/plumed/bin:$PATH \
+    PLUMED_KERNEL=/opt/plumed/lib/libplumedKernel.so \
+    PLUMED_ROOT=/opt/plumed/lib/plumed \
+    PYTHONPATH=/opt/openmm-plumed/install/python \
+    LD_LIBRARY_PATH=/opt/openmm-plumed/install/lib:/opt/plumed/lib
+WORKDIR /workspace
+CMD ["/bin/bash"]

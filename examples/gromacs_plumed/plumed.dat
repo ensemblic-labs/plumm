@@ -1,0 +1,16 @@
+# A PLUMED input that PLUMM translates into OpenMM forces (no PLUMED at run time).
+# A small OneOPES-style replica: a multithermal ensemble on the potential energy, plus OPES Explore
+# on the C7 hydrogen bond between the ACE carbonyl O (atom 6) and the NME amide H (atom 18).
+
+ene: ENERGY
+hb: COORDINATION GROUPA=6 GROUPB=18 SWITCH={RATIONAL R_0=0.25 NN=6 MM=12}
+rg: GYRATION ATOMS=2,5,6,7,9,11,15,16,17,19
+
+ecv: ECV_MULTITHERMAL ARG=ene TEMP_MAX=400
+opesX: OPES_EXPANDED ARG=ecv.* PACE=500
+opes: OPES_METAD_EXPLORE ARG=hb SIGMA=0.05 PACE=500 BARRIER=15
+
+# Keep the peptide compact.
+uwall: UPPER_WALLS ARG=rg AT=0.35 KAPPA=1000
+
+PRINT ARG=hb,rg STRIDE=500 FILE=COLVAR

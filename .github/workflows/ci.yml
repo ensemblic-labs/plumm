@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    # No GPU on hosted runners: the native backend builds Reference/CPU kernels
+    # only, and CUDA/PLUMED tests are opt-in (PLUMM_TEST_CUDA, PLUMM_TEST_PLUMED).
+    name: ${{ matrix.native == 'ON' && 'native backend' || 'pure Python' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        native: ["ON", "OFF"]
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          environment-file: environment.yml
+          activate-environment: plumm
+          miniforge-version: latest
+      - name: Install
+        run: pip install --no-build-isolation --no-deps -v -e . -Ccmake.define.PLUMM_NATIVE=${{ matrix.native }}
+      - name: Native backend status
+        run: python -c "from plumm import native; print('available:', native.available())"
+      - name: Test
+        env:
+          # Fail, rather than skip, native tests when the backend should be built.
+          PLUMM_TEST_NATIVE: ${{ matrix.native == 'ON' && '1' || '0' }}
+        run: pytest -q

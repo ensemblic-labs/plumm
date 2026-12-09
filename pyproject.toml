@@ -1,0 +1,44 @@
+[build-system]
+requires = ["scikit-build-core>=0.10"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "plumm"
+version = "1.0.0"
+description = "OpenMM-native enhanced sampling with CVPack collective variables"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "Dominykas Lukauskis", email = "dom@ensembliclabs.com" }]
+dependencies = ["openmm>=8.5", "cvpack>=0.12", "numpy>=1.26", "scipy>=1.12"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+mpi = ["mpi4py>=4"]
+# plumm.from_pdb; openff-toolkit and openff-nagl are on conda-forge only, so install them with conda (see docs/prepare.md)
+prepare = ["pdbfixer", "openmmforcefields", "propka"]
+
+[project.scripts]
+plumm = "plumm.cli:main"
+
+[tool.scikit-build]
+# The optional native backend (native/CMakeLists.txt). It needs OpenMM's
+# headers, so build in the environment that provides OpenMM:
+#   pip install --no-build-isolation .
+# Without them the CMake step only warns and a pure-Python package is built.
+cmake.source-dir = "native"
+# Persistent build directory, so `-Ceditable.rebuild=true` can rebuild on import.
+build-dir = "build/{wheel_tag}"
+cmake.version = ">=3.21"
+wheel.packages = ["src/plumm"]
+# A development build installed into src/plumm/_native is not packaged; the
+# wheel's libraries come from this build (plumm/_libs).
+wheel.exclude = ["plumm/_native/**"]
+sdist.exclude = ["outputs", "validation", "build", "src/plumm/_native"]
+
+[tool.scikit-build.cmake.define]
+PLUMM_NATIVE_INSTALL_DIR = "plumm/_libs"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["cuda: requires a working OpenMM CUDA platform", "plumed: optional interoperability test using an external PLUMED executable"]

@@ -1,0 +1,19 @@
+# Coordinates, topologies, structures and trajectories are stored with Git LFS (git lfs install; git lfs pull).
+*.pdb filter=lfs diff=lfs merge=lfs -text
+*.cif filter=lfs diff=lfs merge=lfs -text
+*.gro filter=lfs diff=lfs merge=lfs -text
+*.top filter=lfs diff=lfs merge=lfs -text
+*.itp filter=lfs diff=lfs merge=lfs -text
+*.psf filter=lfs diff=lfs merge=lfs -text
+*.prmtop filter=lfs diff=lfs merge=lfs -text
+*.prm7 filter=lfs diff=lfs merge=lfs -text
+*.inpcrd filter=lfs diff=lfs merge=lfs -text
+*.rst7 filter=lfs diff=lfs merge=lfs -text
+*.sdf filter=lfs diff=lfs merge=lfs -text
+*.mol2 filter=lfs diff=lfs merge=lfs -text
+*.xtc filter=lfs diff=lfs merge=lfs -text
+*.dcd filter=lfs diff=lfs merge=lfs -text
+*.nc filter=lfs diff=lfs merge=lfs -text
+*.npy filter=lfs diff=lfs merge=lfs -text
+*.npz filter=lfs diff=lfs merge=lfs -text
+*.png filter=lfs diff=lfs merge=lfs -text

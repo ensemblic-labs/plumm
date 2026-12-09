@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use PLUMM, please cite the preprint below."
+title: "PLUMM"
+type: software
+version: "1.0.0"
+license: MIT
+repository-code: "https://github.com/ensemblic-labs/plumm"
+authors:
+  - family-names: Lukauskis
+    given-names: Dominykas
+    affiliation: Ensemblic Labs
+    orcid: "https://orcid.org/0000-0002-4999-2691"
+preferred-citation:
+  type: article
+  title: "PLUMM: GPU-resident enhanced sampling for OpenMM with PLUMED-compatible inputs and outputs"
+  authors:
+    - family-names: Lukauskis
+      given-names: Dominykas
+      affiliation: Ensemblic Labs
+      orcid: "https://orcid.org/0000-0002-4999-2691"
+  journal: ChemRxiv
+  year: 2026
+  doi: "10.26434/chemrxiv.15013706/v1"
+  url: "https://doi.org/10.26434/chemrxiv.15013706/v1"

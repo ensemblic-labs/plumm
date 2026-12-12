@@ -1,4 +1,5 @@
 #include "PlummAcemdInternal.cuh"
+#include "PlummAcemdSpline.cuh"
 #include "PlummKernelSet.h"
 
 #include <algorithm>
@@ -7,9 +8,23 @@
 #include <string>
 #include <vector>
 
+/* Reuse PLUMM's exact eABF/DRR extended-system logic verbatim on GPU. */
+#define PLUMM_SOURCE(...) __VA_ARGS__
+#define DEVICE __host__ __device__ __forceinline__
+#define GLOBAL
+#define PLUMM_U64 unsigned long long
+#include "PlummExtendedLogic.inc"
+#undef PLUMM_U64
+#undef GLOBAL
+#undef DEVICE
+#undef PLUMM_SOURCE
+
 using namespace plumm_acemd;
 
 namespace {
+
+constexpr int kBiasBlockSize = 256;
+constexpr int kBiasNumWarps = kBiasBlockSize / 32;
 
 thread_local std::string gLastError;
 
@@ -87,10 +102,12 @@ __global__ void eval_direct_opes_kernel(
     double* __restrict__ energy_out,
     int with_energy,
     double* __restrict__ last_energy_kJ) {
-  __shared__ double sh_prob[kBlockSize];
-  __shared__ double sh_deriv[3 * kBlockSize];
+  __shared__ double warp_prob[kBiasNumWarps];
+  __shared__ double warp_deriv[3 * kBiasNumWarps];
 
   const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
   const int count = *kernel_count_ptr;
   const int stride = 2 * dim + 1;
 
@@ -104,7 +121,7 @@ __global__ void eval_direct_opes_kernel(
 
   double prob = 0.0;
   double deriv[3] = {0.0, 0.0, 0.0};
-  for (int k = tid; k < count; k += kBlockSize) {
+  for (int k = tid; k < count; k += kBiasBlockSize) {
     const double* row = kernels + k * stride;
     double delta[3], q = 0.0;
     for (int i = 0; i < dim; ++i) {
@@ -120,24 +137,24 @@ __global__ void eval_direct_opes_kernel(
       deriv[i] -= (delta[i] / (row[dim + i] * row[dim + i])) * val;
   }
 
-  sh_prob[tid] = prob;
-  for (int i = 0; i < dim; ++i) sh_deriv[i * kBlockSize + tid] = deriv[i];
+  prob = warp_reduce_sum(prob);
+  if (lane == 0) warp_prob[warp] = prob;
+  for (int i = 0; i < dim; ++i) {
+    double d = warp_reduce_sum(deriv[i]);
+    if (lane == 0) warp_deriv[i * kBiasNumWarps + warp] = d;
+  }
   __syncthreads();
 
-  for (int step = kBlockSize / 2; step > 0; step >>= 1) {
-    if (tid < step) {
-      sh_prob[tid] += sh_prob[tid + step];
-      for (int i = 0; i < dim; ++i)
-        sh_deriv[i * kBlockSize + tid] += sh_deriv[i * kBlockSize + tid + step];
-    }
-    __syncthreads();
-  }
-
   if (tid == 0) {
+    double probability = 0.0;
+    double dsum[3] = {0.0, 0.0, 0.0};
+    for (int ww = 0; ww < kBiasNumWarps; ++ww) {
+      probability += warp_prob[ww];
+      for (int i = 0; i < dim; ++i) dsum[i] += warp_deriv[i * kBiasNumWarps + ww];
+    }
     const double norm_zed = params[0];
     const double prefactor_kT = params[1];
     const double epsilon = params[2];
-    const double probability = sh_prob[0];
     const double energy_kJ = prefactor_kT * log(probability / norm_zed + epsilon);
     *last_energy_kJ = energy_kJ;
     if (with_energy && energy_out) atomicAdd(energy_out, energy_kJ * kKjToKcal);
@@ -145,7 +162,7 @@ __global__ void eval_direct_opes_kernel(
     const double denom = probability + norm_zed * epsilon;
     const double scale_deriv = prefactor_kT / denom;
     for (int i = 0; i < dim; ++i)
-      dEdcv[i] = sh_deriv[i * kBlockSize] * scale_deriv;
+      dEdcv[i] = dsum[i] * scale_deriv;
   }
 }
 
@@ -168,10 +185,12 @@ __global__ void eval_direct_metad_kernel(
     double* __restrict__ energy_out,
     int with_energy,
     double* __restrict__ last_energy_kJ) {
-  __shared__ double sh_energy[kBlockSize];
-  __shared__ double sh_deriv[3 * kBlockSize];
+  __shared__ double warp_energy[kBiasNumWarps];
+  __shared__ double warp_deriv[3 * kBiasNumWarps];
 
   const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
   const int count = *hill_count_ptr;
   const int stride = dim + 1;
 
@@ -184,7 +203,7 @@ __global__ void eval_direct_metad_kernel(
 
   double energy = 0.0;
   double deriv[3] = {0.0, 0.0, 0.0};
-  for (int k = tid; k < count; k += kBlockSize) {
+  for (int k = tid; k < count; k += kBiasBlockSize) {
     const double* row = hills + k * stride;
     double delta[3], q = 0.0;
     for (int i = 0; i < dim; ++i) {
@@ -201,25 +220,88 @@ __global__ void eval_direct_metad_kernel(
       deriv[i] += dscale * delta[i] * is2[i];
   }
 
-  sh_energy[tid] = energy;
-  for (int i = 0; i < dim; ++i) sh_deriv[i * kBlockSize + tid] = deriv[i];
+  energy = warp_reduce_sum(energy);
+  if (lane == 0) warp_energy[warp] = energy;
+  for (int i = 0; i < dim; ++i) {
+    double d = warp_reduce_sum(deriv[i]);
+    if (lane == 0) warp_deriv[i * kBiasNumWarps + warp] = d;
+  }
   __syncthreads();
 
-  for (int step = kBlockSize / 2; step > 0; step >>= 1) {
-    if (tid < step) {
-      sh_energy[tid] += sh_energy[tid + step];
-      for (int i = 0; i < dim; ++i)
-        sh_deriv[i * kBlockSize + tid] += sh_deriv[i * kBlockSize + tid + step];
-    }
-    __syncthreads();
-  }
-
   if (tid == 0) {
-    const double total_kJ = sh_energy[0];
+    double total_kJ = 0.0;
+    double dsum[3] = {0.0, 0.0, 0.0};
+    for (int ww = 0; ww < kBiasNumWarps; ++ww) {
+      total_kJ += warp_energy[ww];
+      for (int i = 0; i < dim; ++i) dsum[i] += warp_deriv[i * kBiasNumWarps + ww];
+    }
     *last_energy_kJ = total_kJ;
     if (with_energy && energy_out) atomicAdd(energy_out, total_kJ * kKjToKcal);
-    for (int i = 0; i < dim; ++i) dEdcv[i] = sh_deriv[i * kBlockSize];
+    for (int i = 0; i < dim; ++i) dEdcv[i] = dsum[i];
   }
+}
+
+/* =========================================================================
+ * GPU Kernel for Extended-System ABF (eABF + CZAR, PlummExtendedLogic.inc)
+ * ========================================================================= */
+__global__ void eval_eabf_kernel(
+    const double* __restrict__ raw_values,
+    double* __restrict__ params,
+    const double* __restrict__ friction,
+    double extended_kT,
+    double* __restrict__ state,
+    double* __restrict__ abf_counts,
+    double* __restrict__ abf_sums,
+    double* __restrict__ czar_counts,
+    double* __restrict__ czar_sums,
+    long long* __restrict__ d_last_step,
+    const unsigned long long* __restrict__ step_ptr,
+    long long step_offset,
+    double timestep_fs,
+    unsigned long long seed,
+    int phase,
+    double* __restrict__ dEdcv,
+    double* __restrict__ energy_out,
+    int with_energy,
+    double* __restrict__ last_energy_kJ) {
+  if (threadIdx.x != 0) return;
+  const int dim = (int)params[PLUMM_X_NUM_CVS];
+
+  /* Auto-configure Langevin coefficients from ACEMD timestep on first evaluation. */
+  if (params[PLUMM_X_DT] <= 0.0 && timestep_fs > 0.0) {
+    const double dt_ps = timestep_fs * 1e-3;
+    params[PLUMM_X_DT] = dt_ps;
+    for (int i = 0; i < dim; ++i) {
+      double* p = params + i * PLUMM_X_STRIDE;
+      const double c1 = exp(-0.5 * friction[i] * dt_ps);
+      const double c2 = sqrt(extended_kT * (1.0 - c1 * c1) / p[PLUMM_X_MASS]);
+      p[PLUMM_X_C1] = c1;
+      p[PLUMM_X_C2] = c2;
+    }
+  }
+
+  double values[3];
+  plummExtendedValues(params, raw_values, values);
+
+  const bool do_step_phase = (phase == ACEMD5_BIAS_PHASE_MD || phase == ACEMD5_BIAS_PHASE_STEP0);
+  if (do_step_phase) {
+    long long cur_step = 0;
+    if (phase == ACEMD5_BIAS_PHASE_STEP0) {
+      cur_step = 0;
+    } else if (step_ptr) {
+      cur_step = (long long)(*step_ptr) - step_offset;
+      if (cur_step < 0) cur_step = 0;
+    }
+    if (cur_step > *d_last_step) {
+      plummExtendedStep(params, state, abf_counts, abf_sums, czar_counts, czar_sums,
+                        values, seed, (unsigned long long)cur_step);
+      *d_last_step = cur_step;
+    }
+  }
+
+  const double energy_kJ = plummExtendedSpring(params, state, values, dEdcv, dim);
+  *last_energy_kJ = energy_kJ;
+  if (with_energy && energy_out) atomicAdd(energy_out, energy_kJ * kKjToKcal);
 }
 
 /* =========================================================================
@@ -343,6 +425,15 @@ struct plumm_acemd_opes {
   int64_t revision = 0;
   bool update_started = false;
   int64_t last_deposited_step = -1;
+  bool auto_deposit = true;
+  bool hold = false;
+  bool has_held = false;
+  int64_t held_step = -1;
+  double held_time_ps = 0.0;
+  std::vector<double> held_cvs;
+  double held_energy_kJ = 0.0;
+  double held_extra_kJ = 0.0;
+  bool held_report = false;
 
   /* Adaptive-sigma host shadow state */
   int64_t adaptive_count = 0;
@@ -567,6 +658,104 @@ struct plumm_acemd_opes {
     return true;
   }
 
+  bool prepare_walker_kernel(const double* raw_values, double weight, double logweight,
+                             double size_for_shrink, double* row_out, cudaStream_t stream) {
+    double values[3];
+    for (int i = 0; i < dim; ++i) {
+      values[i] = normalize_cv(i, raw_values[i]);
+      if (!std::isfinite(values[i])) {
+        gLastError = "Non-finite CV value during OPES walker kernel preparation";
+        return false;
+      }
+    }
+    const double factor = adaptive_sigma ? std::pow(size_for_shrink * (dim + 2.0) / 4.0, -1.0 / (dim + 4.0)) : 1.0;
+    double base[3], variance[3], initial[3], sigmas[3];
+    for (int i = 0; i < dim; ++i) base[i] = sigma0[i];
+    if (sigma_mode == 1) {
+      if (adaptive_count < adaptive_sigma_stride) {
+        gLastError = "Adaptive sigma warmup is incomplete";
+        return false;
+      }
+      const double divisor = explore ? 1.0 : bias_factor;
+      bool any_min = false, small = false, tiny = false;
+      for (int i = 0; i < dim; ++i) {
+        variance[i] = adaptive_m2[i];
+        if (!adaptive_initialized) variance[i] *= bias_factor;
+        base[i] = std::sqrt(std::max(variance[i], 0.0) / (double)adaptive_count / divisor);
+        any_min = any_min || (sigma_min[i] != 0.0);
+        small = small || (base[i] <= 1e-6);
+        tiny = tiny || (base[i] < 1e-6);
+      }
+      if (!adaptive_initialized) {
+        if (!any_min && small) {
+          gLastError = "Adaptive sigma is too small; provide sigma_min or a longer warmup";
+          return false;
+        }
+        for (int i = 0; i < dim; ++i) initial[i] = std::max(base[i], sigma_min[i]);
+      } else if (!any_min && tiny) {
+        for (int i = 0; i < dim; ++i) sigma_min[i] = 1e-6;
+      }
+      for (int i = 0; i < dim; ++i) base[i] = std::max(base[i], sigma_min[i]);
+    }
+    for (int i = 0; i < dim; ++i) sigmas[i] = std::max(base[i] * factor, sigma_min[i]);
+    if (sigma_mode == 1 && !adaptive_initialized) {
+      for (int i = 0; i < dim; ++i) {
+        adaptive_m2[i] = variance[i];
+        sigma0[i] = initial[i];
+      }
+      adaptive_initialized = true;
+      push_tracker_m2(stream);
+    }
+    double ratio = 1.0;
+    for (int i = 0; i < dim; ++i) ratio *= sigma0[i] / sigmas[i];
+    const double amplitude = (explore ? 1.0 : weight) * ratio;
+    for (int i = 0; i < dim; ++i) {
+      row_out[i] = values[i];
+      row_out[dim + i] = sigmas[i];
+    }
+    row_out[2 * dim] = amplitude;
+    (void)logweight;
+    return true;
+  }
+
+  bool deposit_batch(int count, const double* kernels_rows, const double* weights,
+                     const double* logweights, double time_ps, bool write_log,
+                     cudaStream_t stream, bool& reallocated) {
+    if (count <= 0) return true;
+    const int stride = 2 * dim + 1;
+    const int old_size = kernel_set.size();
+    const double old_norm = normalization();
+    const double old_zed = zed;
+    for (int k = 0; k < count; ++k) {
+      sum_weights += weights[k];
+      sum_weights_sq += weights[k] * weights[k];
+      revision += 1;
+      deposition_count += 1;
+    }
+    const double new_norm = normalization();
+    for (int k = 0; k < count; ++k) {
+      kernel_set.add(kernels_rows + (size_t)k * stride, threshold2, k > 0);
+    }
+    PlummPlugin::PlummKernelParameters kp{threshold2, cutoff2, val_at_cutoff, old_norm, new_norm, old_zed};
+    zed = kernel_set.normalization(kp, old_size);
+    if (!std::isfinite(zed) || !(zed > 0.0)) {
+      gLastError = "Non-finite or non-positive OPES Zed";
+      return false;
+    }
+    if (write_log) {
+      for (int k = 0; k < count; ++k) {
+        const double* row = kernels_rows + (size_t)k * stride;
+        kernel_log.push_back(time_ps);
+        for (int i = 0; i < dim; ++i) kernel_log.push_back(row[i]);
+        for (int i = 0; i < dim; ++i) kernel_log.push_back(row[dim + i]);
+        kernel_log.push_back(row[2 * dim]);
+        kernel_log.push_back(logweights[k]);
+      }
+    }
+    reallocated = sync_to_device(stream);
+    return true;
+  }
+
   void record_colvar(double time_ps, const double* raw_values, double energy_kJ, double extra_kJ) {
     colvar_log.push_back(time_ps);
     for (int i = 0; i < dim; ++i) colvar_log.push_back(normalize_cv(i, raw_values[i]));
@@ -598,6 +787,12 @@ struct plumm_acemd_opes {
 struct plumm_acemd_metad {
   int dim = 0;
   int periodic = 0;
+  bool use_grid = false;
+  int grid_sizes[3] = {1, 1, 1};
+  int grid_points = 0;
+  int num_fields = 0;
+  int spline_row_offsets[3] = {0, 0, 0};
+
   double kT = 0.0;
   double height = 0.0;
   double bias_factor = 0.0;  /* <= 0 means standard MetaD */
@@ -611,6 +806,14 @@ struct plumm_acemd_metad {
   std::vector<double> hills;
   int hill_count = 0;
   int64_t last_deposited_step = -1;
+  bool auto_deposit = true;
+  bool hold = false;
+  bool has_held = false;
+  int64_t held_step = -1;
+  double held_time_ps = 0.0;
+  std::vector<double> held_cvs;
+  double held_energy_kJ = 0.0;
+  bool held_report = false;
 
   std::vector<double> last_cvs;
   double last_energy_kJ = 0.0;
@@ -618,6 +821,7 @@ struct plumm_acemd_metad {
   std::vector<double> colvar_log;  /* stride: dim + 2 */
   std::vector<double> hills_log;   /* stride: 2*dim + 3 */
 
+  /* Direct hill buffers (used when !use_grid) */
   double* d_widths = nullptr;
   double* d_inv_sigma2 = nullptr;
   double* d_hills = nullptr;
@@ -625,54 +829,117 @@ struct plumm_acemd_metad {
   int hill_capacity = 0;
   double* d_last_energy_kJ = nullptr;
 
+  /* GPU cubic spline grid buffers (used when use_grid) */
+  double* d_grid_axes = nullptr;
+  double* d_grid_data = nullptr;
+  int* d_spline_row_start = nullptr;
+  int* d_spline_cols = nullptr;
+  double* d_spline_coeffs = nullptr;
+
   double normalize_cv(int i, double v) const {
     if (periodic) return minima[i] + floor_mod(v - minima[i], widths[i]);
     return v;
   }
 
-  bool append_hill(const double* center, double applied_height, double time_ps,
-                   cudaStream_t stream, bool& reallocated) {
-    double vals[3];
-    for (int i = 0; i < dim; ++i) {
-      vals[i] = normalize_cv(i, center[i]);
-      if (!std::isfinite(vals[i])) {
-        gLastError = "Non-finite CV value during Metadynamics deposition";
-        return false;
-      }
-    }
-    const int stride = dim + 1;
-    for (int i = 0; i < dim; ++i) hills.push_back(vals[i]);
-    hills.push_back(applied_height);
-    const int idx = hill_count;
-    hill_count += 1;
-
-    reallocated = false;
-    if (hill_count > hill_capacity) {
-      int new_cap = std::max(4096, hill_capacity * 2);
-      while (new_cap < hill_count) new_cap *= 2;
-      if (d_hills) cudaFree(d_hills);
-      if (cudaMalloc(&d_hills, (size_t)new_cap * stride * sizeof(double)) != cudaSuccess) {
-        gLastError = "CUDA allocation failed growing Metadynamics hill buffer";
-        return false;
-      }
-      hill_capacity = new_cap;
-      reallocated = true;
-      cudaMemcpyAsync(d_hills, hills.data(), (size_t)hill_count * stride * sizeof(double),
-                      cudaMemcpyHostToDevice, stream);
+  void rebuild_spline_fields(cudaStream_t stream) {
+    if (!use_grid || grid_points <= 0) return;
+    const int blocks = (grid_points + kBlockSize - 1) / kBlockSize;
+    auto pass = [&](int axis, int in_field, int out_field) {
+      spline_pass_kernel<<<blocks, kBlockSize, 0, stream>>>(
+          d_spline_row_start, d_spline_cols, d_spline_coeffs, d_grid_data,
+          grid_sizes[0], grid_sizes[1], grid_sizes[2],
+          axis, spline_row_offsets[axis], in_field, out_field);
+    };
+    if (dim == 1) {
+      pass(0, 0, 1);
+    } else if (dim == 2) {
+      pass(0, 0, 1);
+      pass(1, 0, 2);
+      pass(0, 2, 3);
     } else {
-      cudaMemcpyAsync(d_hills + (size_t)idx * stride, hills.data() + (size_t)idx * stride,
-                      (size_t)stride * sizeof(double), cudaMemcpyHostToDevice, stream);
+      pass(0, 0, 1);
+      pass(1, 0, 2);
+      pass(2, 0, 3);
+      pass(0, 2, 4);
+      pass(2, 1, 5);
+      pass(1, 3, 6);
+      pass(0, 6, 7);
     }
-    cudaMemcpyAsync(d_hill_count, &hill_count, sizeof(int), cudaMemcpyHostToDevice, stream);
+  }
 
+  bool append_hills_batch(int count, const double* centers, const double* applied_heights,
+                          double time_ps, bool write_log, cudaStream_t stream, bool& reallocated) {
+    reallocated = false;
+    if (count <= 0) return true;
+    const int stride = dim + 1;
     const double scale = (bias_factor > 1.0) ? (bias_factor / (bias_factor - 1.0)) : 1.0;
     const double biasf_col = (bias_factor > 1.0) ? bias_factor : -1.0;
-    hills_log.push_back(time_ps);
-    for (int i = 0; i < dim; ++i) hills_log.push_back(vals[i]);
-    for (int i = 0; i < dim; ++i) hills_log.push_back(sigmas[i]);
-    hills_log.push_back(applied_height * scale);
-    hills_log.push_back(biasf_col);
+
+    for (int k = 0; k < count; ++k) {
+      double vals[3] = {0.0, 0.0, 0.0};
+      for (int i = 0; i < dim; ++i) {
+        vals[i] = normalize_cv(i, centers[k * dim + i]);
+        if (!std::isfinite(vals[i])) {
+          gLastError = "Non-finite CV value during Metadynamics deposition";
+          return false;
+        }
+        if (use_grid && !periodic && (vals[i] < minima[i] || vals[i] > maxima[i])) {
+          gLastError = "CV left nonperiodic Metadynamics grid domain";
+          return false;
+        }
+      }
+      const double h = applied_heights[k];
+      for (int i = 0; i < dim; ++i) hills.push_back(vals[i]);
+      hills.push_back(h);
+      const int idx = hill_count;
+      hill_count += 1;
+
+      if (use_grid) {
+        const int blocks = (grid_points + kBlockSize - 1) / kBlockSize;
+        add_hill_to_grid_kernel<<<blocks, kBlockSize, 0, stream>>>(
+            d_grid_axes, d_grid_data, dim, periodic,
+            grid_sizes[0], grid_sizes[1], grid_sizes[2],
+            vals[0], (dim > 1 ? vals[1] : 0.0), (dim > 2 ? vals[2] : 0.0),
+            sigmas[0], (dim > 1 ? sigmas[1] : 1.0), (dim > 2 ? sigmas[2] : 1.0),
+            h, kMetadCutoff, kMetadExpCutoff, kMetadStretch);
+      } else {
+        if (hill_count > hill_capacity) {
+          int new_cap = std::max(4096, hill_capacity * 2);
+          while (new_cap < hill_count) new_cap *= 2;
+          if (d_hills) cudaFree(d_hills);
+          if (cudaMalloc(&d_hills, (size_t)new_cap * stride * sizeof(double)) != cudaSuccess) {
+            gLastError = "CUDA allocation failed growing Metadynamics hill buffer";
+            return false;
+          }
+          hill_capacity = new_cap;
+          reallocated = true;
+          cudaMemcpyAsync(d_hills, hills.data(), (size_t)hill_count * stride * sizeof(double),
+                          cudaMemcpyHostToDevice, stream);
+        } else {
+          cudaMemcpyAsync(d_hills + (size_t)idx * stride, hills.data() + (size_t)idx * stride,
+                          (size_t)stride * sizeof(double), cudaMemcpyHostToDevice, stream);
+        }
+      }
+
+      if (write_log) {
+        hills_log.push_back(time_ps);
+        for (int i = 0; i < dim; ++i) hills_log.push_back(vals[i]);
+        for (int i = 0; i < dim; ++i) hills_log.push_back(sigmas[i]);
+        hills_log.push_back(h * scale);
+        hills_log.push_back(biasf_col);
+      }
+    }
+    if (use_grid) {
+      rebuild_spline_fields(stream);
+    } else {
+      cudaMemcpyAsync(d_hill_count, &hill_count, sizeof(int), cudaMemcpyHostToDevice, stream);
+    }
     return true;
+  }
+
+  bool append_hill(const double* center, double applied_height, double time_ps,
+                   cudaStream_t stream, bool& reallocated) {
+    return append_hills_batch(1, center, &applied_height, time_ps, true, stream, reallocated);
   }
 
   void record_colvar(double time_ps, const double* raw_values, double energy_kJ) {
@@ -684,6 +951,64 @@ struct plumm_acemd_metad {
   ~plumm_acemd_metad() {
     auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     freep(d_widths); freep(d_inv_sigma2); freep(d_hills); freep(d_hill_count); freep(d_last_energy_kJ);
+    freep(d_grid_axes); freep(d_grid_data);
+    freep(d_spline_row_start); freep(d_spline_cols); freep(d_spline_coeffs);
+  }
+};
+
+/* =========================================================================
+ * Extended-System ABF (eABF + CZAR) Runtime
+ * ========================================================================= */
+
+struct plumm_acemd_eabf {
+  int dim = 0;
+  int grid_size = 0;
+  double extended_kT = 0.0;
+  uint64_t seed = 0;
+  int64_t report_interval = 500;
+  std::vector<double> minima, maxima, widths, friction;
+  std::vector<int> bins, periodic_per_cv;
+
+  CVSetRuntime cvset;
+
+  std::vector<double> last_cvs;
+  double last_state[PLUMM_XS_SIZE] = {};
+  int64_t last_step = -1;
+  std::vector<double> colvar_log;  /* stride: 5*dim + 2 */
+
+  /* Device buffers */
+  double* d_params = nullptr;
+  double* d_friction = nullptr;
+  double* d_state = nullptr;
+  double* d_abf_counts = nullptr;
+  double* d_abf_sums = nullptr;
+  double* d_czar_counts = nullptr;
+  double* d_czar_sums = nullptr;
+  long long* d_last_step = nullptr;
+  double* d_last_energy_kJ = nullptr;
+
+  double normalize_cv(int i, double v) const {
+    if (periodic_per_cv[i]) return minima[i] + floor_mod(v - minima[i], widths[i]);
+    return v;
+  }
+
+  int colvar_stride() const { return 5 * dim + 2; }
+
+  void record_colvar(double time_ps, const double* raw_values, const double* st) {
+    colvar_log.push_back(time_ps);
+    for (int i = 0; i < dim; ++i) colvar_log.push_back(normalize_cv(i, raw_values[i]));
+    colvar_log.push_back(st[PLUMM_XS_ENERGY]);
+    for (int i = 0; i < dim; ++i) colvar_log.push_back(st[PLUMM_XS_LAMBDA_FORCE + i]);
+    for (int i = 0; i < dim; ++i) colvar_log.push_back(st[PLUMM_XS_VELOCITY_REPORTED + i]);
+    for (int i = 0; i < dim; ++i) colvar_log.push_back(st[PLUMM_XS_BIAS_FORCE + i]);
+    for (int i = 0; i < dim; ++i) colvar_log.push_back(st[PLUMM_XS_SPRING_FORCE + i]);
+  }
+
+  ~plumm_acemd_eabf() {
+    auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    freep(d_params); freep(d_friction); freep(d_state);
+    freep(d_abf_counts); freep(d_abf_sums); freep(d_czar_counts); freep(d_czar_sums);
+    freep(d_last_step); freep(d_last_energy_kJ);
   }
 };
 
@@ -801,7 +1126,7 @@ void opes_compute_callback(const acemd5_bias_context* ctx, void* user_data) {
         b->d_track_mean, b->d_track_m2);
   }
 
-  eval_direct_opes_kernel<<<1, kBlockSize, 0, stream>>>(
+  eval_direct_opes_kernel<<<1, kBiasBlockSize, 0, stream>>>(
       b->cvset.d_raw_values, b->d_widths, b->d_kernels, b->d_kernel_count, b->d_params,
       b->dim, b->periodic, b->cvset.d_derivs, ctx->energy_out, ctx->with_energy,
       b->d_last_energy_kJ);
@@ -845,14 +1170,28 @@ int opes_step_callback(int64_t step, const acemd5_bias_context* ctx, void* user_
         cudaStreamSynchronize(stream);
       }
     }
-    b->record_colvar(time_ps, b->last_cvs.data(), b->last_energy_kJ, extra_kJ);
+    if (b->auto_deposit) {
+      b->record_colvar(time_ps, b->last_cvs.data(), b->last_energy_kJ, extra_kJ);
+    }
     return flags;
   }
 
   if (b->sigma_mode == 1) b->pull_tracker(stream);
+  if (!b->auto_deposit) return flags;
 
   const bool do_deposit = (b->pace > 0 && step > 0 && (step % b->pace == 0));
   const bool do_report = (b->report_interval > 0 && (step % b->report_interval == 0));
+
+  if (b->hold && (do_deposit || do_report)) {
+    b->has_held = true;
+    b->held_step = step;
+    b->held_time_ps = time_ps;
+    b->held_cvs = b->last_cvs;
+    b->held_energy_kJ = b->last_energy_kJ;
+    b->held_extra_kJ = extra_kJ;
+    b->held_report = do_report;
+    return flags;
+  }
 
   if (b->updates_enabled(time_ps)) {
     if (!b->update_started) {
@@ -887,10 +1226,17 @@ void metad_compute_callback(const acemd5_bias_context* ctx, void* user_data) {
 
   b->cvset.evaluate(ctx, stream);
 
-  eval_direct_metad_kernel<<<1, kBlockSize, 0, stream>>>(
-      b->cvset.d_raw_values, b->d_widths, b->d_inv_sigma2, b->d_hills, b->d_hill_count,
-      b->dim, b->periodic, b->cvset.d_derivs, ctx->energy_out, ctx->with_energy,
-      b->d_last_energy_kJ);
+  if (b->use_grid) {
+    eval_grid_metad_kernel<<<1, 1, 0, stream>>>(
+        b->cvset.d_raw_values, b->d_grid_axes, b->d_grid_data,
+        b->dim, b->periodic, b->grid_sizes[0], b->grid_sizes[1], b->grid_sizes[2],
+        b->cvset.d_derivs, ctx->energy_out, ctx->with_energy, b->d_last_energy_kJ, kKjToKcal);
+  } else {
+    eval_direct_metad_kernel<<<1, kBiasBlockSize, 0, stream>>>(
+        b->cvset.d_raw_values, b->d_widths, b->d_inv_sigma2, b->d_hills, b->d_hill_count,
+        b->dim, b->periodic, b->cvset.d_derivs, ctx->energy_out, ctx->with_energy,
+        b->d_last_energy_kJ);
+  }
 
   b->cvset.scatter_forces(ctx, stream);
 }
@@ -913,12 +1259,26 @@ int metad_step_callback(int64_t step, const acemd5_bias_context* ctx, void* user
   int flags = ACEMD5_BIAS_STEP_OK;
 
   if (ctx->phase == ACEMD5_BIAS_PHASE_STEP0) {
-    b->record_colvar(time_ps, b->last_cvs.data(), b->last_energy_kJ);
+    if (b->auto_deposit) {
+      b->record_colvar(time_ps, b->last_cvs.data(), b->last_energy_kJ);
+    }
     return flags;
   }
 
+  if (!b->auto_deposit) return flags;
+
   const bool do_report = (b->report_interval > 0 && (step % b->report_interval == 0));
   const bool do_deposit = (b->pace > 0 && step > 0 && (step % b->pace == 0));
+
+  if (b->hold && (do_deposit || do_report)) {
+    b->has_held = true;
+    b->held_step = step;
+    b->held_time_ps = time_ps;
+    b->held_cvs = b->last_cvs;
+    b->held_energy_kJ = b->last_energy_kJ;
+    b->held_report = do_report;
+    return flags;
+  }
 
   if (do_report) {
     b->record_colvar(time_ps, b->last_cvs.data(), b->last_energy_kJ);
@@ -938,6 +1298,48 @@ int metad_step_callback(int64_t step, const acemd5_bias_context* ctx, void* user
     if (reallocated) flags |= ACEMD5_BIAS_STEP_DROP_GRAPHS;
   }
   return flags;
+}
+
+void eabf_compute_callback(const acemd5_bias_context* ctx, void* user_data) {
+  auto* b = static_cast<plumm_acemd_eabf_t*>(user_data);
+  if (!b || !ctx) return;
+  cudaStream_t stream = static_cast<cudaStream_t>(ctx->stream);
+
+  b->cvset.evaluate(ctx, stream);
+
+  eval_eabf_kernel<<<1, 1, 0, stream>>>(
+      b->cvset.d_raw_values, b->d_params, b->d_friction, b->extended_kT,
+      b->d_state, b->d_abf_counts, b->d_abf_sums, b->d_czar_counts, b->d_czar_sums,
+      b->d_last_step, ctx->step_ptr, ctx->step_offset, ctx->timestep_fs,
+      (unsigned long long)b->seed, ctx->phase,
+      b->cvset.d_derivs, ctx->energy_out, ctx->with_energy, b->d_last_energy_kJ);
+
+  b->cvset.scatter_forces(ctx, stream);
+}
+
+int eabf_step_callback(int64_t step, const acemd5_bias_context* ctx, void* user_data) {
+  auto* b = static_cast<plumm_acemd_eabf_t*>(user_data);
+  if (!b || !ctx) return -1;
+  cudaStream_t stream = static_cast<cudaStream_t>(ctx->stream);
+
+  cudaMemcpyAsync(b->last_cvs.data(), b->cvset.d_raw_values, (size_t)b->dim * sizeof(double),
+                  cudaMemcpyDeviceToHost, stream);
+  cudaMemcpyAsync(b->last_state, b->d_state, PLUMM_XS_SIZE * sizeof(double),
+                  cudaMemcpyDeviceToHost, stream);
+  long long h_last_step = -1;
+  cudaMemcpyAsync(&h_last_step, b->d_last_step, sizeof(long long), cudaMemcpyDeviceToHost, stream);
+  if (cudaStreamSynchronize(stream) != cudaSuccess) {
+    gLastError = "CUDA error downloading eABF state";
+    return -1;
+  }
+  b->last_step = (int64_t)h_last_step;
+
+  const double time_ps = (double)step * ctx->timestep_fs * 1e-3;
+  if (ctx->phase == ACEMD5_BIAS_PHASE_STEP0 ||
+      (b->report_interval > 0 && (step % b->report_interval == 0))) {
+    b->record_colvar(time_ps, b->last_cvs.data(), b->last_state);
+  }
+  return ACEMD5_BIAS_STEP_OK;
 }
 
 void restraint_compute_callback(const acemd5_bias_context* ctx, void* user_data) {
@@ -1436,6 +1838,69 @@ int plumm_acemd_opes_deposit_host(plumm_acemd_opes_t* bias, const double* values
   return 0;
 }
 
+int plumm_acemd_opes_prepare_walker_kernel(
+    plumm_acemd_opes_t* bias, const double* values, double weight, double logweight,
+    double size_for_shrink, double* row_out) {
+  if (!bias || !values || !row_out) { gLastError = "prepare_walker_kernel: bad arguments"; return -1; }
+  if (!bias->prepare_walker_kernel(values, weight, logweight, size_for_shrink, row_out, 0)) return -1;
+  cudaDeviceSynchronize();
+  return 0;
+}
+
+int plumm_acemd_opes_deposit_batch(
+    plumm_acemd_opes_t* bias, int count, const double* kernels_rows,
+    const double* weights, const double* logweights, double time_ps, int write_log) {
+  if (!bias || count < 0 || (count > 0 && (!kernels_rows || !weights || !logweights))) {
+    gLastError = "opes_deposit_batch: bad arguments";
+    return -1;
+  }
+  bool reallocated = false;
+  if (!bias->deposit_batch(count, kernels_rows, weights, logweights, time_ps, write_log != 0, 0, reallocated))
+    return -1;
+  cudaDeviceSynchronize();
+  return reallocated ? 1 : 0;
+}
+
+void plumm_acemd_opes_set_auto_deposit(plumm_acemd_opes_t* bias, int enabled) {
+  if (bias) bias->auto_deposit = (enabled != 0);
+}
+
+void plumm_acemd_opes_set_hold(plumm_acemd_opes_t* bias, int hold) {
+  if (bias) bias->hold = (hold != 0);
+}
+
+int plumm_acemd_opes_has_held(const plumm_acemd_opes_t* bias) {
+  return (bias && bias->has_held) ? 1 : 0;
+}
+
+int plumm_acemd_opes_release_hold(plumm_acemd_opes_t* bias) {
+  if (!bias) return -1;
+  if (!bias->has_held) return 0;
+  bias->has_held = false;
+  bool reallocated = false;
+  const int64_t step = bias->held_step;
+  const double time_ps = bias->held_time_ps;
+  if (bias->updates_enabled(time_ps)) {
+    if (!bias->update_started) {
+      bias->update_started = true;
+    } else if (bias->pace > 0 && step > 0 && (step % bias->pace == 0) && step > bias->last_deposited_step) {
+      if (!bias->deposit(bias->held_cvs.data(), bias->held_energy_kJ, bias->held_extra_kJ, time_ps, 0, reallocated))
+        return -1;
+      bias->last_deposited_step = step;
+      cudaDeviceSynchronize();
+    }
+  }
+  if (bias->held_report) {
+    bias->record_colvar(time_ps, bias->held_cvs.data(), bias->held_energy_kJ, bias->held_extra_kJ);
+  }
+  return reallocated ? 1 : 0;
+}
+
+void plumm_acemd_opes_record_colvar_now(plumm_acemd_opes_t* bias, double time_ps, double extra_kJ) {
+  if (!bias) return;
+  bias->record_colvar(time_ps, bias->last_cvs.data(), bias->last_energy_kJ, extra_kJ);
+}
+
 int plumm_acemd_opes_get_state(
     const plumm_acemd_opes_t* bias, double* cvs_out, double* energy_kJ_out,
     double* rct_kJ_out, double* zed_out, double* neff_out,
@@ -1520,6 +1985,7 @@ void plumm_acemd_opes_clear_logs(plumm_acemd_opes_t* bias) {
 plumm_acemd_metad_t* plumm_acemd_metad_create(
     const plumm_acemd_cvset_t* cvset,
     const double* minima, const double* maxima, const double* sigmas,
+    const int* grid_points,
     int periodic, double kT, double height, double bias_factor,
     int64_t pace, int64_t report_interval) {
   if (!cvset) { gLastError = "null cvset"; return nullptr; }
@@ -1546,25 +2012,70 @@ plumm_acemd_metad_t* plumm_acemd_metad_create(
   b->last_cvs.assign(dim, 0.0);
   b->last_energy_kJ = 0.0;
 
-  if (!b->cvset.init(cvset->spec, gLastError)) { delete b; return nullptr; }
-
-  const int stride = dim + 1;
-  b->hill_capacity = 4096;
-  cudaError_t err = cudaSuccess;
-  err = cudaMalloc(&b->d_widths, (size_t)dim * sizeof(double));
-  if (err == cudaSuccess) err = cudaMalloc(&b->d_inv_sigma2, (size_t)dim * sizeof(double));
-  if (err == cudaSuccess) err = cudaMalloc(&b->d_hills, (size_t)b->hill_capacity * stride * sizeof(double));
-  if (err == cudaSuccess) err = cudaMalloc(&b->d_hill_count, sizeof(int));
-  if (err == cudaSuccess) err = cudaMalloc(&b->d_last_energy_kJ, sizeof(double));
-  if (err != cudaSuccess) {
-    gLastError = std::string("CUDA allocation failed in metad_create: ") + cudaGetErrorString(err);
-    delete b;
-    return nullptr;
+  if (grid_points && grid_points[0] > 0) {
+    b->use_grid = true;
+    b->grid_points = 1;
+    for (int i = 0; i < 3; ++i) {
+      b->grid_sizes[i] = (i < dim) ? grid_points[i] : 1;
+      if (i < dim && b->grid_sizes[i] < 4) {
+        gLastError = "Metadynamics grid requires at least 4 grid_points per axis";
+        delete b;
+        return nullptr;
+      }
+      b->grid_points *= b->grid_sizes[i];
+    }
+    b->num_fields = (dim == 1) ? 2 : (dim == 2 ? 4 : 8);
   }
 
-  cudaMemcpy(b->d_widths, b->widths.data(), (size_t)dim * sizeof(double), cudaMemcpyHostToDevice);
-  cudaMemcpy(b->d_inv_sigma2, b->inv_sigma2.data(), (size_t)dim * sizeof(double), cudaMemcpyHostToDevice);
-  cudaMemset(b->d_hill_count, 0, sizeof(int));
+  if (!b->cvset.init(cvset->spec, gLastError)) { delete b; return nullptr; }
+
+  cudaError_t err = cudaSuccess;
+  err = cudaMalloc(&b->d_last_energy_kJ, sizeof(double));
+  if (b->use_grid) {
+    std::vector<double> axes;
+    std::vector<int> row_start, cols;
+    std::vector<double> coeffs;
+    const int mode = (dim == 1) ? 0 : 1;
+    for (int i = 0; i < dim; ++i) {
+      auto ax = spline_grid_axis(b->grid_sizes[i], b->minima[i], b->maxima[i]);
+      axes.insert(axes.end(), ax.begin(), ax.end());
+      b->spline_row_offsets[i] = (int)row_start.size();
+      build_spline_operator(ax, b->periodic != 0, mode, row_start, cols, coeffs);
+    }
+    if (err == cudaSuccess) err = cudaMalloc(&b->d_grid_axes, axes.size() * sizeof(double));
+    if (err == cudaSuccess)
+      err = cudaMalloc(&b->d_grid_data, (size_t)b->num_fields * (size_t)b->grid_points * sizeof(double));
+    if (err == cudaSuccess) err = cudaMalloc(&b->d_spline_row_start, row_start.size() * sizeof(int));
+    if (err == cudaSuccess) err = cudaMalloc(&b->d_spline_cols, std::max<size_t>(1, cols.size()) * sizeof(int));
+    if (err == cudaSuccess) err = cudaMalloc(&b->d_spline_coeffs, std::max<size_t>(1, coeffs.size()) * sizeof(double));
+    if (err != cudaSuccess) {
+      gLastError = std::string("CUDA allocation failed in metad_create (grid): ") + cudaGetErrorString(err);
+      delete b;
+      return nullptr;
+    }
+    cudaMemcpy(b->d_grid_axes, axes.data(), axes.size() * sizeof(double), cudaMemcpyHostToDevice);
+    cudaMemset(b->d_grid_data, 0, (size_t)b->num_fields * (size_t)b->grid_points * sizeof(double));
+    cudaMemcpy(b->d_spline_row_start, row_start.data(), row_start.size() * sizeof(int), cudaMemcpyHostToDevice);
+    if (!cols.empty()) {
+      cudaMemcpy(b->d_spline_cols, cols.data(), cols.size() * sizeof(int), cudaMemcpyHostToDevice);
+      cudaMemcpy(b->d_spline_coeffs, coeffs.data(), coeffs.size() * sizeof(double), cudaMemcpyHostToDevice);
+    }
+  } else {
+    const int stride = dim + 1;
+    b->hill_capacity = 4096;
+    if (err == cudaSuccess) err = cudaMalloc(&b->d_widths, (size_t)dim * sizeof(double));
+    if (err == cudaSuccess) err = cudaMalloc(&b->d_inv_sigma2, (size_t)dim * sizeof(double));
+    if (err == cudaSuccess) err = cudaMalloc(&b->d_hills, (size_t)b->hill_capacity * stride * sizeof(double));
+    if (err == cudaSuccess) err = cudaMalloc(&b->d_hill_count, sizeof(int));
+    if (err != cudaSuccess) {
+      gLastError = std::string("CUDA allocation failed in metad_create: ") + cudaGetErrorString(err);
+      delete b;
+      return nullptr;
+    }
+    cudaMemcpy(b->d_widths, b->widths.data(), (size_t)dim * sizeof(double), cudaMemcpyHostToDevice);
+    cudaMemcpy(b->d_inv_sigma2, b->inv_sigma2.data(), (size_t)dim * sizeof(double), cudaMemcpyHostToDevice);
+    cudaMemset(b->d_hill_count, 0, sizeof(int));
+  }
   cudaMemset(b->d_last_energy_kJ, 0, sizeof(double));
   cudaDeviceSynchronize();
   return b;
@@ -1590,6 +2101,77 @@ int plumm_acemd_metad_deposit_host(plumm_acemd_metad_t* bias, const double* cent
   if (!bias || !center) { gLastError = "metad_deposit_host: bad arguments"; return -1; }
   bool reallocated = false;
   if (!bias->append_hill(center, applied_height, time_ps, 0, reallocated)) return -1;
+  cudaDeviceSynchronize();
+  return 0;
+}
+
+int plumm_acemd_metad_deposit_batch(plumm_acemd_metad_t* bias, int count, const double* centers,
+                                    const double* applied_heights, double time_ps, int write_log) {
+  if (!bias || count < 0 || (count > 0 && (!centers || !applied_heights))) {
+    gLastError = "metad_deposit_batch: bad arguments";
+    return -1;
+  }
+  bool reallocated = false;
+  if (!bias->append_hills_batch(count, centers, applied_heights, time_ps, write_log != 0, 0, reallocated))
+    return -1;
+  cudaDeviceSynchronize();
+  return reallocated ? 1 : 0;
+}
+
+void plumm_acemd_metad_set_auto_deposit(plumm_acemd_metad_t* bias, int enabled) {
+  if (bias) bias->auto_deposit = (enabled != 0);
+}
+
+void plumm_acemd_metad_set_hold(plumm_acemd_metad_t* bias, int hold) {
+  if (bias) bias->hold = (hold != 0);
+}
+
+int plumm_acemd_metad_has_held(const plumm_acemd_metad_t* bias) {
+  return (bias && bias->has_held) ? 1 : 0;
+}
+
+int plumm_acemd_metad_release_hold(plumm_acemd_metad_t* bias) {
+  if (!bias) return -1;
+  if (!bias->has_held) return 0;
+  bias->has_held = false;
+  bool reallocated = false;
+  const int64_t step = bias->held_step;
+  const double time_ps = bias->held_time_ps;
+  if (bias->held_report) {
+    bias->record_colvar(time_ps, bias->held_cvs.data(), bias->held_energy_kJ);
+  }
+  if (bias->pace > 0 && step > 0 && (step % bias->pace == 0) && step > bias->last_deposited_step) {
+    double h = bias->height;
+    if (bias->bias_factor > 1.0)
+      h *= std::exp(-bias->held_energy_kJ / (bias->kT * (bias->bias_factor - 1.0)));
+    if (!bias->append_hill(bias->held_cvs.data(), h, time_ps, 0, reallocated)) return -1;
+    bias->last_deposited_step = step;
+    cudaDeviceSynchronize();
+  }
+  return reallocated ? 1 : 0;
+}
+
+void plumm_acemd_metad_record_colvar_now(plumm_acemd_metad_t* bias, double time_ps) {
+  if (!bias) return;
+  bias->record_colvar(time_ps, bias->last_cvs.data(), bias->last_energy_kJ);
+}
+
+int plumm_acemd_metad_get_grid(const plumm_acemd_metad_t* bias, double* out, int max_points) {
+  if (!bias || !bias->use_grid) return 0;
+  const int copy_n = std::min(bias->grid_points, max_points);
+  if (out && copy_n > 0) {
+    cudaMemcpy(out, bias->d_grid_data, (size_t)copy_n * sizeof(double), cudaMemcpyDeviceToHost);
+  }
+  return bias->grid_points;
+}
+
+int plumm_acemd_metad_set_grid(plumm_acemd_metad_t* bias, const double* values, int num_points) {
+  if (!bias || !bias->use_grid || !values || num_points != bias->grid_points) {
+    gLastError = "metad_set_grid: grid size mismatch or grid not enabled";
+    return -1;
+  }
+  cudaMemcpy(bias->d_grid_data, values, (size_t)num_points * sizeof(double), cudaMemcpyHostToDevice);
+  bias->rebuild_spline_fields(0);
   cudaDeviceSynchronize();
   return 0;
 }
@@ -1811,6 +2393,196 @@ int plumm_acemd_restraint_get_colvar(const plumm_acemd_restraint_t* r, double* o
 void plumm_acemd_restraint_clear_logs(plumm_acemd_restraint_t* r) {
   if (!r) return;
   r->colvar_log.clear();
+}
+
+/* ---- Extended-System ABF (eABF + CZAR) ---- */
+
+plumm_acemd_eabf_t* plumm_acemd_eabf_create(
+    const plumm_acemd_cvset_t* cvset,
+    const double* minima, const double* maxima, const int* bins, const int* periodic_per_cv,
+    const double* kappa, const double* mass, const double* friction,
+    double extended_kT, double full_samples, const double* max_factor,
+    const double* wall_lower, const double* wall_upper, const double* wall_kappa,
+    uint64_t seed, int64_t report_interval) {
+  if (!cvset || !minima || !maxima || !bins || !periodic_per_cv || !kappa || !mass || !friction || !max_factor) {
+    gLastError = "eabf_create: null argument";
+    return nullptr;
+  }
+  const int dim = cvset->spec.num_cvs;
+  if (dim < 1 || dim > 3) {
+    gLastError = "ExtendedABF requires 1 to 3 CVs";
+    return nullptr;
+  }
+
+  auto* b = new plumm_acemd_eabf();
+  b->dim = dim;
+  b->extended_kT = extended_kT;
+  b->seed = seed;
+  b->report_interval = report_interval;
+  b->minima.assign(minima, minima + dim);
+  b->maxima.assign(maxima, maxima + dim);
+  b->widths.resize(dim);
+  b->bins.assign(bins, bins + dim);
+  b->periodic_per_cv.assign(periodic_per_cv, periodic_per_cv + dim);
+  b->friction.assign(friction, friction + dim);
+  b->last_cvs.assign(dim, 0.0);
+
+  int gsize = 1;
+  for (int i = 0; i < dim; ++i) {
+    b->widths[i] = maxima[i] - minima[i];
+    if (bins[i] <= 0) {
+      gLastError = "eABF bins must be positive";
+      delete b;
+      return nullptr;
+    }
+    gsize *= bins[i];
+  }
+  b->grid_size = gsize;
+
+  if (!b->cvset.init(cvset->spec, gLastError)) { delete b; return nullptr; }
+
+  double h_params[PLUMM_X_P_SIZE] = {};
+  for (int i = 0; i < dim; ++i) {
+    double* p = h_params + i * PLUMM_X_STRIDE;
+    p[PLUMM_X_MINIMUM] = minima[i];
+    p[PLUMM_X_MAXIMUM] = maxima[i];
+    p[PLUMM_X_BINS] = (double)bins[i];
+    p[PLUMM_X_PERIODIC] = periodic_per_cv[i] ? 1.0 : 0.0;
+    p[PLUMM_X_KAPPA] = kappa[i];
+    p[PLUMM_X_MASS] = mass[i];
+    p[PLUMM_X_C1] = 1.0;
+    p[PLUMM_X_C2] = 0.0;
+    p[PLUMM_X_MAX_FACTOR] = max_factor[i];
+    p[PLUMM_X_WALL_LOWER] = wall_lower ? wall_lower[i] : 0.0;
+    p[PLUMM_X_WALL_UPPER] = wall_upper ? wall_upper[i] : 0.0;
+    p[PLUMM_X_WALL_KAPPA] = wall_kappa ? wall_kappa[i] : 0.0;
+  }
+  h_params[PLUMM_X_FULL_SAMPLES] = full_samples;
+  h_params[PLUMM_X_DT] = 0.0;  /* populated automatically on first eval from ctx->timestep_fs */
+  h_params[PLUMM_X_NUM_CVS] = (double)dim;
+
+  cudaError_t err = cudaSuccess;
+  err = cudaMalloc(&b->d_params, PLUMM_X_P_SIZE * sizeof(double));
+  if (err == cudaSuccess) err = cudaMalloc(&b->d_friction, (size_t)dim * sizeof(double));
+  if (err == cudaSuccess) err = cudaMalloc(&b->d_state, PLUMM_XS_SIZE * sizeof(double));
+  if (err == cudaSuccess) err = cudaMalloc(&b->d_abf_counts, (size_t)gsize * sizeof(double));
+  if (err == cudaSuccess) err = cudaMalloc(&b->d_abf_sums, (size_t)gsize * (size_t)dim * sizeof(double));
+  if (err == cudaSuccess) err = cudaMalloc(&b->d_czar_counts, (size_t)gsize * sizeof(double));
+  if (err == cudaSuccess) err = cudaMalloc(&b->d_czar_sums, (size_t)gsize * (size_t)dim * sizeof(double));
+  if (err == cudaSuccess) err = cudaMalloc(&b->d_last_step, sizeof(long long));
+  if (err == cudaSuccess) err = cudaMalloc(&b->d_last_energy_kJ, sizeof(double));
+  if (err != cudaSuccess) {
+    gLastError = std::string("CUDA allocation failed in eabf_create: ") + cudaGetErrorString(err);
+    delete b;
+    return nullptr;
+  }
+
+  const long long neg1 = -1;
+  cudaMemcpy(b->d_params, h_params, PLUMM_X_P_SIZE * sizeof(double), cudaMemcpyHostToDevice);
+  cudaMemcpy(b->d_friction, b->friction.data(), (size_t)dim * sizeof(double), cudaMemcpyHostToDevice);
+  cudaMemset(b->d_state, 0, PLUMM_XS_SIZE * sizeof(double));
+  cudaMemset(b->d_abf_counts, 0, (size_t)gsize * sizeof(double));
+  cudaMemset(b->d_abf_sums, 0, (size_t)gsize * (size_t)dim * sizeof(double));
+  cudaMemset(b->d_czar_counts, 0, (size_t)gsize * sizeof(double));
+  cudaMemset(b->d_czar_sums, 0, (size_t)gsize * (size_t)dim * sizeof(double));
+  cudaMemcpy(b->d_last_step, &neg1, sizeof(long long), cudaMemcpyHostToDevice);
+  cudaMemset(b->d_last_energy_kJ, 0, sizeof(double));
+  cudaDeviceSynchronize();
+  return b;
+}
+
+void plumm_acemd_eabf_destroy(plumm_acemd_eabf_t* bias) { delete bias; }
+void* plumm_acemd_eabf_compute_fn(void) { return reinterpret_cast<void*>(&eabf_compute_callback); }
+void* plumm_acemd_eabf_step_fn(void) { return reinterpret_cast<void*>(&eabf_step_callback); }
+
+int64_t plumm_acemd_eabf_step_period(const plumm_acemd_eabf_t* bias) {
+  return (bias && bias->report_interval > 0) ? bias->report_interval : 0;
+}
+
+const double* plumm_acemd_eabf_energy_ptr(const plumm_acemd_eabf_t* bias) {
+  return bias ? bias->d_last_energy_kJ : nullptr;
+}
+
+int plumm_acemd_eabf_get_state(const plumm_acemd_eabf_t* bias, double* cvs_out,
+                               double* state_out, int64_t* last_step_out) {
+  if (!bias) return -1;
+  std::vector<double> cvs(bias->dim, 0.0);
+  double st[PLUMM_XS_SIZE] = {};
+  long long ls = -1;
+  cudaMemcpy(cvs.data(), bias->cvset.d_raw_values, (size_t)bias->dim * sizeof(double), cudaMemcpyDeviceToHost);
+  cudaMemcpy(st, bias->d_state, PLUMM_XS_SIZE * sizeof(double), cudaMemcpyDeviceToHost);
+  cudaMemcpy(&ls, bias->d_last_step, sizeof(long long), cudaMemcpyDeviceToHost);
+  if (cvs_out)
+    for (int i = 0; i < bias->dim; ++i) cvs_out[i] = bias->normalize_cv(i, cvs[i]);
+  if (state_out) std::memcpy(state_out, st, PLUMM_XS_SIZE * sizeof(double));
+  if (last_step_out) *last_step_out = (int64_t)ls;
+  return 0;
+}
+
+int plumm_acemd_eabf_set_state(plumm_acemd_eabf_t* bias, const double* state, int64_t last_step) {
+  if (!bias || !state) return -1;
+  const long long ls = (long long)last_step;
+  cudaMemcpy(bias->d_state, state, PLUMM_XS_SIZE * sizeof(double), cudaMemcpyHostToDevice);
+  cudaMemcpy(bias->d_last_step, &ls, sizeof(long long), cudaMemcpyHostToDevice);
+  std::memcpy(bias->last_state, state, PLUMM_XS_SIZE * sizeof(double));
+  bias->last_step = last_step;
+  cudaDeviceSynchronize();
+  return 0;
+}
+
+int plumm_acemd_eabf_grid_size(const plumm_acemd_eabf_t* bias) {
+  return bias ? bias->grid_size : 0;
+}
+
+int plumm_acemd_eabf_get_grids(const plumm_acemd_eabf_t* bias,
+                               double* abf_counts_out, double* abf_sums_out,
+                               double* czar_counts_out, double* czar_sums_out) {
+  if (!bias) return -1;
+  const size_t n = (size_t)bias->grid_size;
+  const size_t nd = n * (size_t)bias->dim;
+  if (abf_counts_out) cudaMemcpy(abf_counts_out, bias->d_abf_counts, n * sizeof(double), cudaMemcpyDeviceToHost);
+  if (abf_sums_out) cudaMemcpy(abf_sums_out, bias->d_abf_sums, nd * sizeof(double), cudaMemcpyDeviceToHost);
+  if (czar_counts_out) cudaMemcpy(czar_counts_out, bias->d_czar_counts, n * sizeof(double), cudaMemcpyDeviceToHost);
+  if (czar_sums_out) cudaMemcpy(czar_sums_out, bias->d_czar_sums, nd * sizeof(double), cudaMemcpyDeviceToHost);
+  return 0;
+}
+
+int plumm_acemd_eabf_set_grids(plumm_acemd_eabf_t* bias,
+                               const double* abf_counts, const double* abf_sums,
+                               const double* czar_counts, const double* czar_sums) {
+  if (!bias) return -1;
+  const size_t n = (size_t)bias->grid_size;
+  const size_t nd = n * (size_t)bias->dim;
+  if (abf_counts) cudaMemcpy(bias->d_abf_counts, abf_counts, n * sizeof(double), cudaMemcpyHostToDevice);
+  if (abf_sums) cudaMemcpy(bias->d_abf_sums, abf_sums, nd * sizeof(double), cudaMemcpyHostToDevice);
+  if (czar_counts) cudaMemcpy(bias->d_czar_counts, czar_counts, n * sizeof(double), cudaMemcpyHostToDevice);
+  if (czar_sums) cudaMemcpy(bias->d_czar_sums, czar_sums, nd * sizeof(double), cudaMemcpyHostToDevice);
+  cudaDeviceSynchronize();
+  return 0;
+}
+
+int plumm_acemd_eabf_colvar_stride(const plumm_acemd_eabf_t* bias) {
+  return bias ? bias->colvar_stride() : 0;
+}
+
+int plumm_acemd_eabf_colvar_count(const plumm_acemd_eabf_t* bias) {
+  if (!bias) return 0;
+  const int s = bias->colvar_stride();
+  return s > 0 ? (int)(bias->colvar_log.size() / (size_t)s) : 0;
+}
+
+int plumm_acemd_eabf_get_colvar(const plumm_acemd_eabf_t* bias, double* out, int max_rows) {
+  if (!bias) return -1;
+  const int stride = bias->colvar_stride();
+  const int n = (int)(bias->colvar_log.size() / (size_t)stride);
+  const int copy_n = std::min(n, max_rows);
+  if (out && copy_n > 0) std::memcpy(out, bias->colvar_log.data(), (size_t)copy_n * stride * sizeof(double));
+  return n;
+}
+
+void plumm_acemd_eabf_clear_logs(plumm_acemd_eabf_t* bias) {
+  if (!bias) return;
+  bias->colvar_log.clear();
 }
 
 }  // extern "C"

@@ -727,3 +727,227 @@ def test_metadynamics_end_to_end_md_and_doctor(tmp_path, bias_factor):
 
     report = check_run(out_dir)
     assert not report.errors, f"plumm check reported errors: {report.errors}"
+
+
+@pytest.mark.parametrize("dim", [1, 2, 3])
+def test_metadynamics_grid_1d_2d_3d_parity(dim):
+    """GPU cubic spline grid in 1D, 2D, and 3D matches OpenMM plumm.Metadynamics."""
+    from plumm import Metadynamics, Variable
+    from plumm.acemd import AcemdMetadynamics
+
+    _, sys_ac, positions, variables = alanine()
+    if dim == 1:
+        vlist = [variables[0]]
+        centers = [[-1.0], [0.5]]
+    elif dim == 2:
+        vlist = list(variables)
+        centers = [[-1.0, 0.8], [0.4, -0.7]]
+    else:
+        vlist = [
+            Variable(cvpack.Distance(4, 8, pbc=False, name="d1"), 0.05, 0.05, 0.8, 25),
+            Variable(cvpack.Distance(8, 14, pbc=False, name="d2"), 0.05, 0.05, 0.8, 25),
+            Variable(cvpack.Distance(4, 16, pbc=False, name="d4_16"), 0.05, 0.1, 0.8, 33),
+        ]
+        centers = [[0.24, 0.24, 0.35], [0.28, 0.20, 0.42]]
+
+    _, sys_omm, _, _ = alanine()
+    omm_m = Metadynamics(sys_omm, vlist, temperature=300, height=1.5, bias_factor=6.0, pace=100, report_interval=100)
+    ac_m = AcemdMetadynamics(vlist, temperature=300, height=1.5, bias_factor=6.0, pace=100, report_interval=100, grid=True)
+
+    ctx = mm.Context(sys_omm, mm.VerletIntegrator(0.002 * unit.picosecond), mm.Platform.getPlatformByName("Reference"))
+    ctx.setPositions(positions)
+    for c, h in zip(centers, [1.5, 0.9]):
+        omm_m._deposit(c, h, ctx)
+        ac_m.deposit_host(c, h, time_ps=0.0)
+
+    st = ctx.getState(getEnergy=True, getForces=True, groups=1 << omm_m.force.getForceGroup())
+    omm_e = st.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
+    omm_f = st.getForces(asNumpy=True).value_in_unit(unit.kilojoule_per_mole / unit.nanometer)
+
+    unb_f = _acemd_unbiased_forces(sys_ac, positions)
+    res = ac_m.run(sys_ac, positions, steps=0, timestep=2.0, thermostat=False, stepzero=True,
+                   precision="mixed", deterministic=True)
+    ac_f = res["forces"] * KCAL_A_TO_KJ_NM - unb_f
+    ac_e = res["state"]["energy_kJ"]
+
+    assert abs(ac_e - omm_e) < 1e-11
+    np.testing.assert_allclose(ac_f, omm_f, atol=2e-4, rtol=1e-4)
+    np.testing.assert_allclose(ac_m.bias_grid(), omm_m.grid, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(ac_m.free_energy(), omm_m.free_energy(), atol=1e-11, rtol=1e-11)
+    ac_m.close()
+
+
+def test_metadynamics_direct_vs_grid_mode():
+    """AcemdMetadynamics(grid=False) agrees with grid=True on smooth hills."""
+    from plumm.acemd import AcemdMetadynamics
+
+    _, sys_ac, positions, variables = alanine()
+    unb_f = _acemd_unbiased_forces(sys_ac, positions)
+    with (
+        AcemdMetadynamics(variables, temperature=300, height=1.2, bias_factor=6.0, pace=100, grid=True) as m_grid,
+        AcemdMetadynamics(variables, temperature=300, height=1.2, bias_factor=6.0, pace=100, grid=False) as m_dir,
+    ):
+        for c, h in ([[-1.1, 0.7], 1.2], [[-0.9, 1.0], 0.8]):
+            m_grid.deposit_host(c, h)
+            m_dir.deposit_host(c, h)
+        r_g = m_grid.run(sys_ac, positions, steps=0, timestep=2.0, thermostat=False, stepzero=True, deterministic=True)
+        r_d = m_dir.run(sys_ac, positions, steps=0, timestep=2.0, thermostat=False, stepzero=True, deterministic=True)
+        assert abs(r_g["state"]["energy_kJ"] - r_d["state"]["energy_kJ"]) < 1e-4
+        fg = r_g["forces"] * KCAL_A_TO_KJ_NM - unb_f
+        fd = r_d["forces"] * KCAL_A_TO_KJ_NM - unb_f
+        np.testing.assert_allclose(fg, fd, atol=5e-3, rtol=5e-3)
+
+
+def test_eabf_step0_and_multistep_md_and_drr_outputs(tmp_path):
+    """AcemdExtendedABF runs GPU eABF+CZAR, matches step-0 ExtendedABF, and writes DRR files."""
+    from plumm.abf import ExtendedABF, read_gradients
+    from plumm.acemd import AcemdExtendedABF
+
+    _, sys_ac, positions, variables = alanine()
+    _, sys_omm, _, _ = alanine()
+    seed = 1234567
+
+    omm_abf = ExtendedABF(sys_omm, variables, temperature=300, bins=24, kappa=200.0, tau=0.5,
+                          friction=8.0, full_samples=50, seed=seed, report_interval=50, backend="host")
+    ctx = mm.Context(sys_omm, mm.VerletIntegrator(0.002 * unit.picosecond), mm.Platform.getPlatformByName("Reference"))
+    ctx.setPositions(positions)
+    omm_abf._dt = 0.002
+    omm_abf._c1 = np.exp(-0.5 * omm_abf.friction * omm_abf._dt)
+    omm_abf._c2 = np.sqrt(omm_abf.extended_kT * (1.0 - omm_abf._c1 ** 2) / omm_abf.mass)
+    cv0 = np.array([v.normalize(x) for v, x in zip(variables, omm_abf.force.getCollectiveVariableValues(ctx))])
+    omm_abf._calculate(cv0)
+    omm_abf._update(0)
+
+    out_dir = tmp_path / "eabf"
+    with AcemdExtendedABF(variables, temperature=300, bins=24, kappa=200.0, tau=0.5, friction=8.0,
+                          full_samples=50, seed=seed, report_interval=50, output_dir=out_dir) as ac_abf:
+        r0 = ac_abf.run(sys_ac, positions, steps=0, timestep=2.0, thermostat=False, stepzero=True,
+                        precision="mixed", deterministic=True)
+        st0 = r0["state"]
+        assert st0["initialized"]
+        assert st0["last_step"] == 0
+        np.testing.assert_allclose(st0["lambda_force"], omm_abf._lambda_force, atol=1e-12)
+        np.testing.assert_allclose(st0["lambda"], omm_abf._lambda, atol=1e-12)
+        np.testing.assert_allclose(st0["velocity"], omm_abf._velocity, atol=1e-12)
+        np.testing.assert_allclose(st0["spring_force"], omm_abf._spring_force, atol=1e-12)
+        assert abs(st0["energy_kJ"] - omm_abf._energy) < 1e-12
+
+    out_md = tmp_path / "eabf_md"
+    d_var = Variable(cvpack.Distance(4, 16, pbc=False, name="d4_16"), 0.05, 0.1, 0.8, 36)
+    with AcemdExtendedABF([d_var], temperature=300, bins=35, kappa=500.0, tau=0.5, friction=8.0,
+                          full_samples=20, extended_walls=[(0.15, 0.75)], extended_wall_kappa=1000.0,
+                          seed=99, report_interval=50, output_dir=out_md) as eabf:
+        res = eabf.run(sys_ac, positions, steps=500, timestep=2.0, temperature=300.0,
+                       thermostat=True, precision="mixed", seed=42)
+        assert res["state"]["last_step"] == 500
+        assert int(eabf.counts("czar").sum()) == 501
+        assert int(eabf.counts("abf").sum()) == 501
+        centers, fe = eabf.free_energy("czar")
+        assert centers.shape == (35, 1)
+        assert np.isfinite(fe).sum() >= 2
+        eabf.write_gradients()
+
+    parsed = read_gradients(out_md / "eabf", estimator="czar")
+    assert int(parsed["counts"].sum()) == 501
+    assert (out_md / "eabf.czar.pmf").exists()
+    assert (out_md / "COLVAR").exists()
+
+
+def test_acemd_simulation_chunked_step_and_state_swap():
+    """AcemdSimulation supports chunked step(), set_state(), and potential_energy_kJ()."""
+    from plumm.acemd import AcemdHarmonicRestraint, AcemdSimulation
+
+    _, sys_ac, positions, variables = alanine()
+    with AcemdHarmonicRestraint(variables[0], center=-1.0, k=100.0) as rest:
+        with AcemdSimulation(sys_ac, positions, biases=[rest], timestep=2.0, temperature=300.0,
+                             thermostat=True, precision="mixed", seed=7) as sim:
+            sim.step(100)
+            assert sim.current_step == 100
+            s1 = sim.state()
+            e1 = sim.potential_energy_kJ()
+            sim.step(100)
+            assert sim.current_step == 200
+            s2 = sim.state()
+            assert not np.allclose(s1["positions"], s2["positions"])
+            sim.set_state(positions=s1["positions"], velocities=s1["velocities"], box=s1["box"], tilt=s1["tilt"])
+            e1_again = sim.potential_energy_kJ()
+            assert abs(e1_again - e1) < 1e-3
+
+
+@pytest.mark.parametrize("kind", ["opes", "opes_explore", "metad"])
+def test_multiple_walkers_shared_bias_and_outputs(kind, tmp_path):
+    """2-walker AcemdMultipleWalkers produces identical bias state on both walkers and clean outputs."""
+    from plumm.acemd import AcemdMetadynamics, AcemdMultipleWalkers, AcemdOPES, AcemdOPESExplore
+    from plumm.doctor import check_run
+
+    _, sys0, pos0, variables = alanine()
+    _, sys1, pos1, _ = alanine()
+    d0, d1 = tmp_path / f"{kind}_w0", tmp_path / f"{kind}_w1"
+
+    if kind == "opes":
+        b0 = AcemdOPES(variables, temperature=300, barrier=30, pace=100, report_interval=100, output_dir=d0)
+        b1 = AcemdOPES(variables, temperature=300, barrier=30, pace=100, report_interval=100, output_dir=d1)
+    elif kind == "opes_explore":
+        b0 = AcemdOPESExplore(variables, temperature=300, barrier=30, pace=100, report_interval=100, output_dir=d0)
+        b1 = AcemdOPESExplore(variables, temperature=300, barrier=30, pace=100, report_interval=100, output_dir=d1)
+    else:
+        b0 = AcemdMetadynamics(variables, temperature=300, height=1.2, bias_factor=6.0, pace=100,
+                               report_interval=100, output_dir=d0, grid=True)
+        b1 = AcemdMetadynamics(variables, temperature=300, height=1.2, bias_factor=6.0, pace=100,
+                               report_interval=100, output_dir=d1, grid=True)
+
+    with AcemdMultipleWalkers([b0, b1]) as mw:
+        mw.run([sys0, sys1], [pos0, pos1], steps=500, timestep=2.0, temperature=300.0, seeds=[11, 22])
+        if kind == "metad":
+            assert b0.state()["hill_count"] == 10
+            assert b1.state()["hill_count"] == 10
+            np.testing.assert_allclose(b0.bias_grid(), b1.bias_grid(), atol=1e-13, rtol=1e-13)
+            assert (d0 / "HILLS").exists() and not (d1 / "HILLS").exists()
+        else:
+            assert b0.state()["deposition_count"] == 10
+            assert b1.state()["deposition_count"] == 10
+            np.testing.assert_allclose(b0.kernels(), b1.kernels(), atol=1e-13, rtol=1e-13)
+            assert abs(b0.state()["zed"] - b1.state()["zed"]) < 1e-13
+            assert (d0 / "KERNELS").exists() and not (d1 / "KERNELS").exists()
+
+    assert (d0 / "COLVAR").exists() and (d1 / "COLVAR").exists()
+    rep0 = check_run(d0, kernels_per_deposition=2)
+    assert not rep0.errors, f"plumm check walker 0 errors: {rep0.errors}"
+
+
+@pytest.mark.parametrize("bias_order", ["consistent", "plumed"])
+def test_replica_exchange_hrex_with_restraints_and_opes(bias_order, tmp_path):
+    """3-replica AcemdReplicaExchange runs HREX with restraints and OPES, swapping configs and logging."""
+    from plumm.acemd import AcemdHarmonicRestraint, AcemdOPES, AcemdReplicaExchange, AcemdSimulation
+    from plumm.io import read_table
+
+    _, sys0, pos0, variables = alanine()
+    _, sys1, pos1, _ = alanine()
+    _, sys2, pos2, _ = alanine()
+
+    b0 = AcemdHarmonicRestraint(variables[0], center=-1.2, k=5.0)
+    b1 = AcemdOPES(variables, temperature=300, barrier=20, pace=100, report_interval=100, output_dir=tmp_path / "r1")
+    b2 = AcemdHarmonicRestraint(variables[0], center=-1.1, k=5.0)
+
+    sims = [
+        AcemdSimulation(sys0, pos0, biases=[b0], timestep=2.0, temperature=300.0, seed=101),
+        AcemdSimulation(sys1, pos1, biases=[b1], timestep=2.0, temperature=300.0, seed=102),
+        AcemdSimulation(sys2, pos2, biases=[b2], timestep=2.0, temperature=300.0, seed=103),
+    ]
+    out_dir = tmp_path / f"hrex_{bias_order}"
+    with AcemdReplicaExchange(sims, [b0, b1, b2], temperature=300.0, exchange_interval=100,
+                              seed=42, output_dir=out_dir, bias_order=bias_order) as hrex:
+        hrex.step(600)
+        rates = hrex.acceptance_rates()
+        assert hrex.attempt_count == 6
+        assert len(rates) == 2
+        assert np.all(np.isfinite(rates))
+        assert np.any(rates > 0.0)
+        assert sorted(hrex.replica_index) == [0, 1, 2]
+
+    ex_fields, _, ex_data = read_table(out_dir / "EXCHANGES")
+    ri_fields, _, ri_data = read_table(out_dir / "REPLICA_INDEX")
+    assert ex_fields == ["time", "step", "replica_a", "replica_b", "delta", "probability", "accepted"]
+    assert ri_fields == ["time", "step", "r0", "r1", "r2"]
+    assert len(ex_data) == 6
+    assert len(ri_data) == 6

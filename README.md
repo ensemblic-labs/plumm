@@ -80,7 +80,7 @@ plumm check out                                                        # consist
 - CVs: [RMSD](docs/rmsd.md), [coordination and contact maps](docs/switching.md), [fitted frames](docs/frame.md)
 - Inputs: [GROMACS, Amber and PLUMED files](docs/inputs.md), [from a PDB](docs/prepare.md)
 - Analysis: [reweighting](docs/reweighting.md), [checking a run](docs/reliability.md)
-- Performance: [the native backend](docs/native.md), [benchmarks](docs/performance.md)
+- Performance: [the native backend](docs/native.md), [ACEMD 5 backend](docs/acemd.md), [benchmarks](docs/performance.md)
 - [Validation](docs/validation.md) and [provenance of the test inputs](docs/provenance.md)
 
 ## Tests

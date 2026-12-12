@@ -57,7 +57,11 @@ constexpr double kKjToKcal = 1.0 / 4.184;
 constexpr double kAngstromToNm = 0.1;
 constexpr double kForceKjNmToKcalA = 0.1 / 4.184;
 constexpr int kBlockSize = 128;
+constexpr int kWarpSize = 32;
+constexpr int kNumWarps = kBlockSize / kWarpSize;
 constexpr int kSwitchSize = 16;
+constexpr int kFusedSwMaxParticles = 256;
+constexpr int kFusedSwMaxCenters = 64;
 
 inline double floor_mod(double a, double b) {
   double m = std::fmod(a, b);
@@ -164,31 +168,73 @@ __device__ __forceinline__ void delta_vec(
   }
 }
 
-__device__ __forceinline__ double block_reduce_sum(double val, volatile double* temp) {
-  const int tid = threadIdx.x;
-  __syncthreads();
-  temp[tid] = val;
-  __syncthreads();
-  for (int step = blockDim.x / 2; step > 0; step >>= 1) {
-    if (tid < step) temp[tid] += temp[tid + step];
-    __syncthreads();
-  }
-  return temp[0];
+__device__ __forceinline__ double warp_reduce_sum(double val) {
+  for (int offset = 16; offset > 0; offset >>= 1)
+    val += __shfl_down_sync(0xffffffffu, val, offset);
+  return val;
 }
 
-__device__ __forceinline__ void block_reduce_many(double* vals, int count, volatile double* temp) {
+__device__ __forceinline__ double block_reduce_sum(double val, double* warp_buf) {
   const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  val = warp_reduce_sum(val);
+  if (lane == 0) warp_buf[warp] = val;
   __syncthreads();
-  for (int c = 0; c < count; ++c) temp[c * blockDim.x + tid] = vals[c];
-  __syncthreads();
-  for (int step = blockDim.x / 2; step > 0; step >>= 1) {
-    if (tid < step) {
-      for (int c = 0; c < count; ++c)
-        temp[c * blockDim.x + tid] += temp[c * blockDim.x + tid + step];
-    }
-    __syncthreads();
+  if (warp == 0) {
+    double sum = (lane < kNumWarps) ? warp_buf[lane] : 0.0;
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) warp_buf[0] = sum;
   }
-  for (int c = 0; c < count; ++c) vals[c] = temp[c * blockDim.x];
+  __syncthreads();
+  return warp_buf[0];
+}
+
+__device__ __forceinline__ void block_reduce_many(double* vals, int count, double* warp_buf) {
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  for (int c = 0; c < count; ++c) {
+    double v = warp_reduce_sum(vals[c]);
+    if (lane == 0) warp_buf[c * kNumWarps + warp] = v;
+  }
+  __syncthreads();
+  if (tid < count) {
+    double s = 0.0;
+    for (int w = 0; w < kNumWarps; ++w) s += warp_buf[tid * kNumWarps + w];
+    warp_buf[tid * kNumWarps] = s;
+  }
+  __syncthreads();
+  for (int c = 0; c < count; ++c) vals[c] = warp_buf[c * kNumWarps];
+}
+
+/* Inclusive scan of a 3-vector across a kBlockSize=128 block using warp shuffles (2 syncs total). */
+__device__ __forceinline__ void block_inclusive_scan3(double val[3], double warp_sums[3 * kNumWarps]) {
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  for (int k = 0; k < 3; ++k) {
+    double x = val[k];
+    for (int offset = 1; offset < 32; offset <<= 1) {
+      const double y = __shfl_up_sync(0xffffffffu, x, offset);
+      if (lane >= offset) x += y;
+    }
+    val[k] = x;
+    if (lane == 31) warp_sums[3 * warp + k] = x;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    double acc[3] = {0.0, 0.0, 0.0};
+    for (int w = 0; w < kNumWarps; ++w) {
+      for (int k = 0; k < 3; ++k) {
+        const double cur = warp_sums[3 * w + k];
+        warp_sums[3 * w + k] = acc[k];
+        acc[k] += cur;
+      }
+    }
+  }
+  __syncthreads();
+  for (int k = 0; k < 3; ++k) val[k] += warp_sums[3 * warp + k];
 }
 
 __device__ __forceinline__ double top_eigen4(double a[4][4], double* q) {
@@ -314,7 +360,7 @@ __global__ void eval_rmsd_cvs_kernel(
     const double* __restrict__ reference_sum,
     double* __restrict__ raw_values,
     double* __restrict__ rmsd_forces) {
-  __shared__ volatile double temp[10 * kBlockSize];
+  __shared__ double temp[10 * kNumWarps];
   __shared__ double shared[13];
 
   const int r = blockIdx.x;
@@ -400,8 +446,9 @@ __global__ void eval_group_cvs_kernel(
     double* __restrict__ scratch,
     double* __restrict__ raw_values,
     double* __restrict__ group_forces) {
-  __shared__ volatile double temp[kBlockSize];
-  __shared__ volatile double many[13 * kBlockSize];
+  __shared__ double temp[kNumWarps];
+  __shared__ double many[13 * kNumWarps];
+  __shared__ double warp_scan[3 * kNumWarps];
   __shared__ double shared[18];
 
   const int g = blockIdx.x;
@@ -443,19 +490,11 @@ __global__ void eval_group_cvs_kernel(
       for (int k = 0; k < 3; ++k) scratch[3 * i + k] = p[k] + shift[k];
     }
     if (use_pbc && chunk > 0) {
-      for (int k = 0; k < 3; ++k) many[3 * tid + k] = shift[k];
-      __syncthreads();
-      for (int offset = 1; offset < kBlockSize; offset *= 2) {
-        double earlier[3] = {0, 0, 0};
-        if (tid >= offset)
-          for (int k = 0; k < 3; ++k) earlier[k] = many[3 * (tid - offset) + k];
-        __syncthreads();
-        for (int k = 0; k < 3; ++k) many[3 * tid + k] += earlier[k];
-        __syncthreads();
-      }
+      double scanned[3] = {shift[0], shift[1], shift[2]};
+      block_inclusive_scan3(scanned, warp_scan);
       for (int i = first; i < last; ++i)
         for (int k = 0; k < 3; ++k)
-          scratch[3 * i + k] += many[3 * tid + k] - shift[k];
+          scratch[3 * i + k] += scanned[k] - shift[k];
     }
     __syncthreads();
 
@@ -626,8 +665,9 @@ __global__ void eval_switching_centers_kernel(
     const double* __restrict__ member_weights,
     double* __restrict__ centers,
     int num_centers) {
-  __shared__ double scan[3 * kBlockSize];
-  __shared__ volatile double temp[kBlockSize];
+  __shared__ double warp_scan[3 * kNumWarps];
+  __shared__ double last_carry[3];
+  __shared__ double temp[kNumWarps];
 
   const int c = blockIdx.x;
   if (c >= num_centers) return;
@@ -655,19 +695,14 @@ __global__ void eval_switching_centers_kernel(
       for (int k = 0; k < 3; ++k) d[k] = p[k] - q[k];
       if (use_pbc) plummMinimumImage(d, box, recip);
     }
-    for (int k = 0; k < 3; ++k) scan[3 * tid + k] = d[k];
-    __syncthreads();
-    for (int offset = 1; offset < kBlockSize; offset *= 2) {
-      double add[3] = {0, 0, 0};
-      if (tid >= offset)
-        for (int k = 0; k < 3; ++k) add[k] = scan[3 * (tid - offset) + k];
-      __syncthreads();
-      for (int k = 0; k < 3; ++k) scan[3 * tid + k] += add[k];
-      __syncthreads();
-    }
+    double scanned[3] = {d[0], d[1], d[2]};
+    block_inclusive_scan3(scanned, warp_scan);
     if (j < end)
-      for (int k = 0; k < 3; ++k) sum[k] += member_weights[j] * (carry[k] + scan[3 * tid + k]);
-    for (int k = 0; k < 3; ++k) carry[k] += scan[3 * (kBlockSize - 1) + k];
+      for (int k = 0; k < 3; ++k) sum[k] += member_weights[j] * (carry[k] + scanned[k]);
+    if (tid == kBlockSize - 1)
+      for (int k = 0; k < 3; ++k) last_carry[k] = scanned[k];
+    __syncthreads();
+    for (int k = 0; k < 3; ++k) carry[k] += last_carry[k];
     __syncthreads();
   }
   double first[3];
@@ -694,7 +729,7 @@ __global__ void eval_switching_pairs_kernel(
     double* __restrict__ raw_values,
     double* __restrict__ atom_unit_forces,
     double* __restrict__ center_forces) {
-  __shared__ volatile double temp[kBlockSize];
+  __shared__ double temp[kNumWarps];
 
   const int gid = blockIdx.x * blockDim.x + threadIdx.x;
   const int gsize = gridDim.x * blockDim.x;
@@ -747,6 +782,142 @@ __global__ void eval_switching_pairs_kernel(
   }
   const double block_sum = block_reduce_sum(local_sum, temp);
   if (threadIdx.x == 0 && block_sum != 0.0) atomicAdd(&raw_values[cv_idx], block_sum);
+}
+
+/* Fused single-block Switching CV kernel (centers + pairs + distribute in 1 launch).
+ * Used when sw_cvs.size() == 1 && num_sw_particles <= kFusedSwMaxParticles && num_sw_centers <= kFusedSwMaxCenters.
+ */
+__global__ void eval_switching_fused_kernel(
+    const float4* __restrict__ pos, const float4* __restrict__ pos_lo,
+    const int4* __restrict__ images, int nonperiodic,
+    double box_x, double box_y, double box_z,
+    double tilt_x, double tilt_y, double tilt_z,
+    const int* __restrict__ particles, int num_particles,
+    const int* __restrict__ center_info, int num_centers,
+    const int* __restrict__ members,
+    const double* __restrict__ member_weights,
+    const int* __restrict__ member_center, int num_members,
+    const int* __restrict__ pairs,
+    const int* __restrict__ pair_switch,
+    const double* __restrict__ pair_terms,
+    const double* __restrict__ switches,
+    int pair_start, int num_pairs, int cv_idx, int flags,
+    double* __restrict__ raw_values,
+    double* __restrict__ atom_unit_forces) {
+  __shared__ double s_pos[3 * kFusedSwMaxParticles];
+  __shared__ double s_atom_f[3 * kFusedSwMaxParticles];
+  __shared__ double s_centers[3 * kFusedSwMaxCenters];
+  __shared__ double s_center_f[3 * kFusedSwMaxCenters];
+  __shared__ double warp_buf[kNumWarps];
+
+  const int tid = threadIdx.x;
+  const float lx_f = (float)box_x, ly_f = (float)box_y, lz_f = (float)box_z;
+  const float tx_f = (float)tilt_x, ty_f = (float)tilt_y, tz_f = (float)tilt_z;
+  const double ax = box_x * kAngstromToNm, by = box_y * kAngstromToNm, cz = box_z * kAngstromToNm;
+  const double bx = tilt_x * kAngstromToNm, cx = tilt_y * kAngstromToNm, cy = tilt_z * kAngstromToNm;
+  const double box[9] = {ax, 0, 0, bx, by, 0, cx, cy, cz};
+  const double recip[3] = {1.0 / ax, 1.0 / by, 1.0 / cz};
+
+  /* 1. Cache all participating particle coordinates in shared memory and zero shared force accumulators. */
+  for (int i = tid; i < num_particles; i += kBlockSize) {
+    double p[3];
+    load_atom_nm(particles[i], pos, pos_lo, images, nonperiodic,
+                 lx_f, ly_f, lz_f, tx_f, ty_f, tz_f, p);
+    s_pos[3 * i + 0] = p[0];
+    s_pos[3 * i + 1] = p[1];
+    s_pos[3 * i + 2] = p[2];
+    s_atom_f[3 * i + 0] = 0.0;
+    s_atom_f[3 * i + 1] = 0.0;
+    s_atom_f[3 * i + 2] = 0.0;
+  }
+  for (int c = tid; c < num_centers; c += kBlockSize) {
+    s_center_f[3 * c + 0] = 0.0;
+    s_center_f[3 * c + 1] = 0.0;
+    s_center_f[3 * c + 2] = 0.0;
+  }
+  __syncthreads();
+
+  /* 2. Compute Centers (one thread per center; members are already in shared memory). */
+  for (int c = tid; c < num_centers; c += kBlockSize) {
+    const int begin = center_info[3 * c + 0];
+    const int end = center_info[3 * c + 1];
+    const int c_pbc = (center_info[3 * c + 2] && !nonperiodic) ? 1 : 0;
+    const int m0 = members[begin];
+    double ref[3] = {s_pos[3 * m0 + 0], s_pos[3 * m0 + 1], s_pos[3 * m0 + 2]};
+    double cur[3] = {ref[0], ref[1], ref[2]};
+    double sum[3] = {0.0, 0.0, 0.0};
+    for (int j = begin + 1; j < end; ++j) {
+      const int mj = members[j], mp = members[j - 1];
+      double d[3] = {
+          s_pos[3 * mj + 0] - s_pos[3 * mp + 0],
+          s_pos[3 * mj + 1] - s_pos[3 * mp + 1],
+          s_pos[3 * mj + 2] - s_pos[3 * mp + 2]};
+      if (c_pbc) plummMinimumImage(d, box, recip);
+      for (int k = 0; k < 3; ++k) {
+        cur[k] += d[k];
+        sum[k] += member_weights[j] * (cur[k] - ref[k]);
+      }
+    }
+    for (int k = 0; k < 3; ++k) s_centers[3 * c + k] = ref[k] + sum[k];
+  }
+  __syncthreads();
+
+  /* 3. Evaluate all pairs in parallel across all 128 threads, accumulating in shared memory. */
+  const int use_pbc = ((flags & 1) && !nonperiodic) ? 1 : 0;
+  const int squared_dist = (flags & 2) ? 1 : 0;
+  const int cmdist = (flags & 4) ? 1 : 0;
+
+  double local_sum = 0.0;
+  for (int item = tid; item < num_pairs; item += kBlockSize) {
+    const int k = pair_start + item;
+    const int a = pairs[2 * k + 0], b = pairs[2 * k + 1];
+    const double* pa = (a >= 0) ? (s_pos + 3 * a) : (s_centers + 3 * (-a - 1));
+    const double* pb = (b >= 0) ? (s_pos + 3 * b) : (s_centers + 3 * (-b - 1));
+    double d[3] = {pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]};
+    if (use_pbc) plummMinimumImage(d, box, recip);
+    const double r2 = dev_dot3(d, d);
+    const double* sw = switches + kSwitchSize * pair_switch[k];
+    double dfunc = 0.0;
+    const double s = (squared_dist ? plummSwitchSqr(sw, r2, &dfunc) : plummSwitch(sw, sqrt(r2), &dfunc));
+    const double w = pair_terms[2 * k + 0];
+    const double coord = w * (s - pair_terms[2 * k + 1]);
+    double factor = w * dfunc;
+    if (cmdist) {
+      local_sum += coord * coord;
+      factor *= 2.0 * coord;
+    } else {
+      local_sum += coord;
+    }
+    if (factor != 0.0) {
+      for (int j = 0; j < 3; ++j) {
+        const double f_a = factor * d[j];
+        if (a >= 0) atomicAdd(&s_atom_f[3 * a + j], f_a);
+        else atomicAdd(&s_center_f[3 * (-a - 1) + j], f_a);
+        if (b >= 0) atomicAdd(&s_atom_f[3 * b + j], -f_a);
+        else atomicAdd(&s_center_f[3 * (-b - 1) + j], -f_a);
+      }
+    }
+  }
+  const double total = block_reduce_sum(local_sum, warp_buf);
+  if (tid == 0) raw_values[cv_idx] = total;
+  __syncthreads();
+
+  /* 4. Distribute center forces into shared atom forces and store to global memory. */
+  for (int j = tid; j < num_members; j += kBlockSize) {
+    const int c = member_center[j];
+    const int slot = members[j];
+    const double w = member_weights[j];
+    for (int k = 0; k < 3; ++k) {
+      const double f = s_center_f[3 * c + k] * w;
+      if (f != 0.0) atomicAdd(&s_atom_f[3 * slot + k], f);
+    }
+  }
+  __syncthreads();
+  for (int i = tid; i < num_particles; i += kBlockSize) {
+    atom_unit_forces[3 * i + 0] = s_atom_f[3 * i + 0];
+    atom_unit_forces[3 * i + 1] = s_atom_f[3 * i + 1];
+    atom_unit_forces[3 * i + 2] = s_atom_f[3 * i + 2];
+  }
 }
 
 __global__ void distribute_switching_centers_kernel(
@@ -1005,34 +1176,48 @@ struct CVSetRuntime {
           d_raw_values, d_group_forces);
     }
     if (!sw_cvs.empty()) {
-      cudaMemsetAsync(d_sw_forces, 0, (size_t)(3 * num_sw_particles) * sizeof(double), stream);
-      if (num_sw_centers > 0) {
-        cudaMemsetAsync(d_sw_center_forces, 0, (size_t)(3 * num_sw_centers) * sizeof(double), stream);
-        eval_switching_centers_kernel<<<num_sw_centers, kBlockSize, 0, stream>>>(
+      if (sw_cvs.size() == 1 && num_sw_particles <= kFusedSwMaxParticles && num_sw_centers <= kFusedSwMaxCenters) {
+        const auto& sw = sw_cvs[0];
+        eval_switching_fused_kernel<<<1, kBlockSize, 0, stream>>>(
             pos, pos_lo, images, ctx->nonperiodic,
             ctx->box[0], ctx->box[1], ctx->box[2],
             ctx->box_tilt[0], ctx->box_tilt[1], ctx->box_tilt[2],
-            d_sw_particles, d_sw_center_info, d_sw_center_members, d_sw_center_weights,
-            d_sw_centers, num_sw_centers);
-      }
-      for (const auto& sw : sw_cvs) {
-        cudaMemsetAsync(d_raw_values + sw.cv_idx, 0, sizeof(double), stream);
-        if (sw.num_pairs > 0) {
-          const int blocks = std::min(64, (sw.num_pairs + kBlockSize - 1) / kBlockSize);
-          eval_switching_pairs_kernel<<<blocks, kBlockSize, 0, stream>>>(
+            d_sw_particles, num_sw_particles,
+            d_sw_center_info, num_sw_centers,
+            d_sw_center_members, d_sw_center_weights, d_sw_member_center, num_sw_center_members,
+            d_sw_pairs, d_sw_pair_switch, d_sw_pair_terms, d_sw_switches,
+            sw.pair_start, sw.num_pairs, sw.cv_idx, sw.flags,
+            d_raw_values, d_sw_forces);
+      } else {
+        cudaMemsetAsync(d_sw_forces, 0, (size_t)(3 * num_sw_particles) * sizeof(double), stream);
+        if (num_sw_centers > 0) {
+          cudaMemsetAsync(d_sw_center_forces, 0, (size_t)(3 * num_sw_centers) * sizeof(double), stream);
+          eval_switching_centers_kernel<<<num_sw_centers, kBlockSize, 0, stream>>>(
               pos, pos_lo, images, ctx->nonperiodic,
               ctx->box[0], ctx->box[1], ctx->box[2],
               ctx->box_tilt[0], ctx->box_tilt[1], ctx->box_tilt[2],
-              d_sw_particles, d_sw_pairs, d_sw_pair_switch, d_sw_pair_terms, d_sw_switches,
-              d_sw_centers, sw.pair_start, sw.num_pairs, sw.cv_idx, sw.flags,
-              d_raw_values, d_sw_forces, d_sw_center_forces);
+              d_sw_particles, d_sw_center_info, d_sw_center_members, d_sw_center_weights,
+              d_sw_centers, num_sw_centers);
         }
-      }
-      if (num_sw_center_members > 0) {
-        const int blocks = (num_sw_center_members + kBlockSize - 1) / kBlockSize;
-        distribute_switching_centers_kernel<<<blocks, kBlockSize, 0, stream>>>(
-            d_sw_center_members, d_sw_center_weights, d_sw_member_center,
-            d_sw_center_forces, d_sw_forces, num_sw_center_members);
+        for (const auto& sw : sw_cvs) {
+          cudaMemsetAsync(d_raw_values + sw.cv_idx, 0, sizeof(double), stream);
+          if (sw.num_pairs > 0) {
+            const int blocks = std::min(64, (sw.num_pairs + kBlockSize - 1) / kBlockSize);
+            eval_switching_pairs_kernel<<<blocks, kBlockSize, 0, stream>>>(
+                pos, pos_lo, images, ctx->nonperiodic,
+                ctx->box[0], ctx->box[1], ctx->box[2],
+                ctx->box_tilt[0], ctx->box_tilt[1], ctx->box_tilt[2],
+                d_sw_particles, d_sw_pairs, d_sw_pair_switch, d_sw_pair_terms, d_sw_switches,
+                d_sw_centers, sw.pair_start, sw.num_pairs, sw.cv_idx, sw.flags,
+                d_raw_values, d_sw_forces, d_sw_center_forces);
+          }
+        }
+        if (num_sw_center_members > 0) {
+          const int blocks = (num_sw_center_members + kBlockSize - 1) / kBlockSize;
+          distribute_switching_centers_kernel<<<blocks, kBlockSize, 0, stream>>>(
+              d_sw_center_members, d_sw_center_weights, d_sw_member_center,
+              d_sw_center_forces, d_sw_forces, num_sw_center_members);
+        }
       }
     }
   }

@@ -26,6 +26,7 @@ typedef struct plumm_acemd_cvset plumm_acemd_cvset_t;
 typedef struct plumm_acemd_opes plumm_acemd_opes_t;
 typedef struct plumm_acemd_metad plumm_acemd_metad_t;
 typedef struct plumm_acemd_restraint plumm_acemd_restraint_t;
+typedef struct plumm_acemd_eabf plumm_acemd_eabf_t;
 
 const char* plumm_acemd_last_error(void);
 
@@ -154,6 +155,34 @@ int plumm_acemd_opes_deposit_host(
     double energy_kJ,
     double time_ps);
 
+/* Multi-walker batch deposition (PLUMED OPES_METAD WALKERS_MPI semantics).
+ * kernels_rows: count * (2*dim + 1) doubles [center0..d-1, sigma0..d-1, amplitude].
+ * weights: count positive weights; logweights: count logweights (for KERNELS log).
+ * write_log: 1 on walker 0, 0 on other walkers.
+ */
+int plumm_acemd_opes_deposit_batch(
+    plumm_acemd_opes_t* bias,
+    int count,
+    const double* kernels_rows,
+    const double* weights,
+    const double* logweights,
+    double time_ps,
+    int write_log);
+
+/* Control automatic deposition in step callback (used by MultipleWalkers / ReplicaExchange). */
+void plumm_acemd_opes_set_auto_deposit(plumm_acemd_opes_t* bias, int enabled);
+void plumm_acemd_opes_set_hold(plumm_acemd_opes_t* bias, int hold);
+int plumm_acemd_opes_has_held(const plumm_acemd_opes_t* bias);
+int plumm_acemd_opes_release_hold(plumm_acemd_opes_t* bias);
+void plumm_acemd_opes_record_colvar_now(plumm_acemd_opes_t* bias, double time_ps, double extra_kJ);
+int plumm_acemd_opes_prepare_walker_kernel(
+    plumm_acemd_opes_t* bias,
+    const double* values,
+    double weight,
+    double logweight,
+    double size_for_shrink,
+    double* row_out);
+
 int plumm_acemd_opes_get_state(
     const plumm_acemd_opes_t* bias,
     double* cvs_out,
@@ -190,12 +219,15 @@ void plumm_acemd_opes_clear_logs(plumm_acemd_opes_t* bias);
 
 /* -------------------------------------------------------------------------
  * Metadynamics (standard and well-tempered, PLUMED stretched-gaussian hills)
+ * Supports O(1) 1D-3D GPU cubic spline grid (grid_points != NULL) or exact
+ * direct hill summation (grid_points == NULL).
  * ------------------------------------------------------------------------- */
 plumm_acemd_metad_t* plumm_acemd_metad_create(
     const plumm_acemd_cvset_t* cvset,
     const double* minima,         /* length dim */
     const double* maxima,         /* length dim */
     const double* sigmas,         /* length dim */
+    const int* grid_points,       /* length dim, or NULL for direct hill summation */
     int periodic,
     double kT,
     double height,                /* initial hill height W0 in kJ/mol */
@@ -209,8 +241,24 @@ void* plumm_acemd_metad_step_fn(void);
 int64_t plumm_acemd_metad_step_period(const plumm_acemd_metad_t* bias);
 const double* plumm_acemd_metad_energy_ptr(const plumm_acemd_metad_t* bias);
 
-/* Deposit one hill directly with applied height (kJ/mol); useful for parity tests & restarts. */
+/* Deposit one or more hills directly with applied heights (kJ/mol). */
 int plumm_acemd_metad_deposit_host(plumm_acemd_metad_t* bias, const double* center, double applied_height, double time_ps);
+int plumm_acemd_metad_deposit_batch(
+    plumm_acemd_metad_t* bias,
+    int count,
+    const double* centers,          /* count * dim */
+    const double* applied_heights,  /* count */
+    double time_ps,
+    int write_log);
+
+void plumm_acemd_metad_set_auto_deposit(plumm_acemd_metad_t* bias, int enabled);
+void plumm_acemd_metad_set_hold(plumm_acemd_metad_t* bias, int hold);
+int plumm_acemd_metad_has_held(const plumm_acemd_metad_t* bias);
+int plumm_acemd_metad_release_hold(plumm_acemd_metad_t* bias);
+void plumm_acemd_metad_record_colvar_now(plumm_acemd_metad_t* bias, double time_ps);
+
+int plumm_acemd_metad_get_grid(const plumm_acemd_metad_t* bias, double* out, int max_points);
+int plumm_acemd_metad_set_grid(plumm_acemd_metad_t* bias, const double* values, int num_points);
 
 int plumm_acemd_metad_get_state(
     const plumm_acemd_metad_t* bias,
@@ -268,6 +316,69 @@ int plumm_acemd_restraint_colvar_stride(const plumm_acemd_restraint_t* r);
 int plumm_acemd_restraint_colvar_count(const plumm_acemd_restraint_t* r);
 int plumm_acemd_restraint_get_colvar(const plumm_acemd_restraint_t* r, double* out, int max_rows);
 void plumm_acemd_restraint_clear_logs(plumm_acemd_restraint_t* r);
+
+/* -------------------------------------------------------------------------
+ * Extended-system ABF (eABF + CZAR, PLUMED DRR semantics) on GPU.
+ * Shares PlummExtendedLogic.inc verbatim with OpenMM-PLUMM.
+ * ------------------------------------------------------------------------- */
+plumm_acemd_eabf_t* plumm_acemd_eabf_create(
+    const plumm_acemd_cvset_t* cvset,
+    const double* minima,          /* length dim */
+    const double* maxima,          /* length dim */
+    const int* bins,               /* length dim */
+    const int* periodic_per_cv,    /* length dim */
+    const double* kappa,           /* length dim, kJ/mol/unit^2 */
+    const double* mass,            /* length dim */
+    const double* friction,        /* length dim, 1/ps */
+    double extended_kT,            /* kJ/mol */
+    double full_samples,
+    const double* max_factor,      /* length dim */
+    const double* wall_lower,      /* length dim */
+    const double* wall_upper,      /* length dim */
+    const double* wall_kappa,      /* length dim, 0 = disabled */
+    uint64_t seed,
+    int64_t report_interval);
+
+void plumm_acemd_eabf_destroy(plumm_acemd_eabf_t* bias);
+void* plumm_acemd_eabf_compute_fn(void);
+void* plumm_acemd_eabf_step_fn(void);
+int64_t plumm_acemd_eabf_step_period(const plumm_acemd_eabf_t* bias);
+const double* plumm_acemd_eabf_energy_ptr(const plumm_acemd_eabf_t* bias);
+
+int plumm_acemd_eabf_get_state(
+    const plumm_acemd_eabf_t* bias,
+    double* cvs_out,               /* length dim, optional */
+    double* state_out,             /* length 23 (PLUMM_XS_SIZE), optional */
+    int64_t* last_step_out);       /* optional */
+
+int plumm_acemd_eabf_set_state(
+    plumm_acemd_eabf_t* bias,
+    const double* state,           /* length 23 (PLUMM_XS_SIZE) */
+    int64_t last_step);
+
+int plumm_acemd_eabf_grid_size(const plumm_acemd_eabf_t* bias);
+
+int plumm_acemd_eabf_get_grids(
+    const plumm_acemd_eabf_t* bias,
+    double* abf_counts_out,        /* length grid_size */
+    double* abf_sums_out,          /* length grid_size * dim */
+    double* czar_counts_out,       /* length grid_size */
+    double* czar_sums_out);        /* length grid_size * dim */
+
+int plumm_acemd_eabf_set_grids(
+    plumm_acemd_eabf_t* bias,
+    const double* abf_counts,
+    const double* abf_sums,
+    const double* czar_counts,
+    const double* czar_sums);
+
+/* COLVAR row (5*dim + 2 doubles):
+ * [time, cv..., bias, fict..., vfict..., biasforce..., springforce...]
+ */
+int plumm_acemd_eabf_colvar_stride(const plumm_acemd_eabf_t* bias);
+int plumm_acemd_eabf_colvar_count(const plumm_acemd_eabf_t* bias);
+int plumm_acemd_eabf_get_colvar(const plumm_acemd_eabf_t* bias, double* out, int max_rows);
+void plumm_acemd_eabf_clear_logs(plumm_acemd_eabf_t* bias);
 
 #ifdef __cplusplus
 }

@@ -1,0 +1,276 @@
+#ifndef PLUMM_ACEMD_H_
+#define PLUMM_ACEMD_H_
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* CV types (matching plumm.native enum values). */
+#define PLUMM_ACEMD_CV_DISTANCE           0
+#define PLUMM_ACEMD_CV_TORSION            1
+#define PLUMM_ACEMD_CV_RMSD               2
+#define PLUMM_ACEMD_CV_ANGLE              3
+#define PLUMM_ACEMD_CV_RADIUS_OF_GYRATION 4
+#define PLUMM_ACEMD_CV_CENTROID_DISTANCE  5
+#define PLUMM_ACEMD_CV_PLUMED_RMSD        7
+#define PLUMM_ACEMD_CV_SWITCHING_SUM      8
+
+/* MovingRestraint verse codes. */
+#define PLUMM_ACEMD_VERSE_BOTH  0
+#define PLUMM_ACEMD_VERSE_UPPER 1
+#define PLUMM_ACEMD_VERSE_LOWER 2
+
+typedef struct plumm_acemd_cvset plumm_acemd_cvset_t;
+typedef struct plumm_acemd_opes plumm_acemd_opes_t;
+typedef struct plumm_acemd_metad plumm_acemd_metad_t;
+typedef struct plumm_acemd_restraint plumm_acemd_restraint_t;
+
+const char* plumm_acemd_last_error(void);
+
+/* -------------------------------------------------------------------------
+ * CVSet builder: shared GPU CV evaluator used by OPES and Restraints/Walls.
+ * All CV coordinates/parameters are in OpenMM/PLUMED units (nm, radians).
+ * ------------------------------------------------------------------------- */
+plumm_acemd_cvset_t* plumm_acemd_cvset_create(void);
+void plumm_acemd_cvset_destroy(plumm_acemd_cvset_t* cvset);
+
+int plumm_acemd_cvset_add_distance(plumm_acemd_cvset_t* cvset, int a, int b, int pbc);
+int plumm_acemd_cvset_add_angle(plumm_acemd_cvset_t* cvset, int a, int b, int c, int pbc);
+int plumm_acemd_cvset_add_torsion(plumm_acemd_cvset_t* cvset, int a, int b, int c, int d, int pbc);
+
+int plumm_acemd_cvset_add_rg(plumm_acemd_cvset_t* cvset, const int* atoms, int n, int squared);
+
+int plumm_acemd_cvset_add_centroid_distance(
+    plumm_acemd_cvset_t* cvset,
+    const int* g1_atoms, const double* g1_weights, int n1,
+    const int* g2_atoms, const double* g2_weights, int n2,
+    int pbc);
+
+int plumm_acemd_cvset_add_rmsd(
+    plumm_acemd_cvset_t* cvset,
+    const int* atoms, const double* ref_xyz_nm, int n);
+
+int plumm_acemd_cvset_add_plumed_rmsd(
+    plumm_acemd_cvset_t* cvset,
+    const int* atoms, const double* ref_xyz_nm,
+    const double* align_weights, const double* displace_weights, int n,
+    int optimal, int squared, int pbc);
+
+/* switches_raw: n_switches * 5 doubles: [r0, d0, nn, mm, dmax] per switch.
+ * pairs: n_pairs * 2 ints; code >= 0 indexes particles[], code < 0 indexes center (-code - 1).
+ * center_members: indexes into particles[] (same convention as plumm.switching._native_spec).
+ */
+int plumm_acemd_cvset_add_switching_sum(
+    plumm_acemd_cvset_t* cvset,
+    const int* particles, int n_particles,
+    const int* center_starts, int n_centers,
+    const int* center_members, const double* center_weights, int n_center_members,
+    const double* switches_raw, int n_switches,
+    const int* pairs, const int* pair_switches,
+    const double* pair_weights, const double* pair_references, int n_pairs,
+    int pbc, int squared_distance, int cmdist);
+
+/* -------------------------------------------------------------------------
+ * OPES (OPES_METAD and OPES_METAD_EXPLORE), with optional GPU adaptive-sigma
+ * fluctuation tracking, update windows, excluded regions, and extra_biases.
+ * ------------------------------------------------------------------------- */
+plumm_acemd_opes_t* plumm_acemd_opes_create_from_cvset(
+    const plumm_acemd_cvset_t* cvset,
+    const double* minima,         /* length dim */
+    const double* maxima,         /* length dim */
+    int periodic,
+    int explore,
+    double kT,
+    double bias_factor,
+    double prefactor,
+    double epsilon,
+    double cutoff2,
+    double val_at_cutoff,
+    double threshold2,
+    int adaptive_sigma,           /* Silverman shrinking (PLUMED inverse of FIXED_SIGMA) */
+    int sigma_mode,               /* 0 = specified, 1 = adaptive fluctuation tracker */
+    int64_t adaptive_sigma_stride,
+    const double* sigma0,         /* length dim (already scaled by sqrt(bias_factor) if explore) */
+    const double* sigma_min,      /* length dim */
+    double initial_weight,
+    int64_t pace,
+    int64_t report_interval,
+    double update_from_ps,
+    int has_update_until,
+    double update_until_ps,
+    const double* excluded_boxes, /* num_excluded * 2 * dim: [lo0, hi0, lo1, hi1, ...] */
+    int num_excluded);
+
+/* Backward-compatible convenience constructor for simple CVs. */
+plumm_acemd_opes_t* plumm_acemd_opes_create(
+    int dim,
+    const int* cv_types,
+    const int* cv_pbc,
+    const int* cv_atoms,
+    const double* minima,
+    const double* maxima,
+    int periodic,
+    int explore,
+    double kT,
+    double bias_factor,
+    double prefactor,
+    double epsilon,
+    double cutoff2,
+    double val_at_cutoff,
+    double threshold2,
+    int adaptive_sigma,
+    const double* sigma0,
+    const double* sigma_min,
+    double initial_weight,
+    int64_t pace,
+    int64_t report_interval);
+
+void plumm_acemd_opes_destroy(plumm_acemd_opes_t* bias);
+
+/* Attach an external device energy scalar (kJ/mol, e.g. from plumm_acemd_restraint_energy_ptr)
+ * to be included in OPES_METAD reweighting (EXTRA_BIAS). */
+int plumm_acemd_opes_add_extra_bias(plumm_acemd_opes_t* bias, const double* device_energy_kJ_ptr);
+
+void* plumm_acemd_opes_compute_fn(void);
+void* plumm_acemd_opes_step_fn(void);
+int64_t plumm_acemd_opes_step_period(const plumm_acemd_opes_t* bias);
+const double* plumm_acemd_opes_energy_ptr(const plumm_acemd_opes_t* bias);
+
+int plumm_acemd_opes_set_state(
+    plumm_acemd_opes_t* bias,
+    const double* rows,
+    int count,
+    double sum_weights,
+    double sum_weights_sq,
+    double zed,
+    int64_t deposition_count,
+    int64_t revision);
+
+int plumm_acemd_opes_deposit_host(
+    plumm_acemd_opes_t* bias,
+    const double* values,
+    double energy_kJ,
+    double time_ps);
+
+int plumm_acemd_opes_get_state(
+    const plumm_acemd_opes_t* bias,
+    double* cvs_out,
+    double* energy_kJ_out,
+    double* rct_kJ_out,
+    double* zed_out,
+    double* neff_out,
+    double* sum_weights_out,
+    double* sum_weights_sq_out,
+    int* nker_out,
+    int64_t* deposition_count_out);
+
+int plumm_acemd_opes_get_adaptive_state(
+    const plumm_acemd_opes_t* bias,
+    int64_t* count_out,
+    int* initialized_out,
+    double* mean_out,
+    double* m2_out,
+    double* sigma0_out);
+
+int plumm_acemd_opes_get_kernels(const plumm_acemd_opes_t* bias, double* rows_out, int max_rows);
+
+/* COLVAR row layout:
+ * - without extra_biases: dim + 6 doubles: [time, cv..., bias, rct, zed, neff, nker]
+ * - with extra_biases:    dim + 9 doubles: [..., extra_bias, total_bias, logweight]
+ * KERNELS row layout:     2*dim + 3 doubles: [time, center..., sigma..., height, logweight]
+ */
+int plumm_acemd_opes_colvar_stride(const plumm_acemd_opes_t* bias);
+int plumm_acemd_opes_colvar_count(const plumm_acemd_opes_t* bias);
+int plumm_acemd_opes_get_colvar(const plumm_acemd_opes_t* bias, double* out, int max_rows);
+int plumm_acemd_opes_kernel_log_count(const plumm_acemd_opes_t* bias);
+int plumm_acemd_opes_get_kernel_log(const plumm_acemd_opes_t* bias, double* out, int max_rows);
+void plumm_acemd_opes_clear_logs(plumm_acemd_opes_t* bias);
+
+/* -------------------------------------------------------------------------
+ * Metadynamics (standard and well-tempered, PLUMED stretched-gaussian hills)
+ * ------------------------------------------------------------------------- */
+plumm_acemd_metad_t* plumm_acemd_metad_create(
+    const plumm_acemd_cvset_t* cvset,
+    const double* minima,         /* length dim */
+    const double* maxima,         /* length dim */
+    const double* sigmas,         /* length dim */
+    int periodic,
+    double kT,
+    double height,                /* initial hill height W0 in kJ/mol */
+    double bias_factor,           /* > 1 for well-tempered, <= 0 for standard */
+    int64_t pace,
+    int64_t report_interval);
+
+void plumm_acemd_metad_destroy(plumm_acemd_metad_t* bias);
+void* plumm_acemd_metad_compute_fn(void);
+void* plumm_acemd_metad_step_fn(void);
+int64_t plumm_acemd_metad_step_period(const plumm_acemd_metad_t* bias);
+const double* plumm_acemd_metad_energy_ptr(const plumm_acemd_metad_t* bias);
+
+/* Deposit one hill directly with applied height (kJ/mol); useful for parity tests & restarts. */
+int plumm_acemd_metad_deposit_host(plumm_acemd_metad_t* bias, const double* center, double applied_height, double time_ps);
+
+int plumm_acemd_metad_get_state(
+    const plumm_acemd_metad_t* bias,
+    double* cvs_out,              /* length dim, optional */
+    double* energy_kJ_out,        /* optional */
+    int* hill_count_out);         /* optional */
+
+/* Return deposited hills as [center0..d-1, applied_height] (stride dim + 1). */
+int plumm_acemd_metad_get_hills(const plumm_acemd_metad_t* bias, double* rows_out, int max_rows);
+
+/* Buffered PLUMED-format COLVAR and HILLS logs:
+ * COLVAR row (dim + 2 doubles):   [time_ps, cv0..d-1, bias_kJ]
+ * HILLS row  (2*dim + 3 doubles): [time_ps, center0..d-1, sigma0..d-1, scaled_height, biasf]
+ */
+int plumm_acemd_metad_colvar_count(const plumm_acemd_metad_t* bias);
+int plumm_acemd_metad_get_colvar(const plumm_acemd_metad_t* bias, double* out, int max_rows);
+int plumm_acemd_metad_hills_log_count(const plumm_acemd_metad_t* bias);
+int plumm_acemd_metad_get_hills_log(const plumm_acemd_metad_t* bias, double* out, int max_rows);
+void plumm_acemd_metad_clear_logs(plumm_acemd_metad_t* bias);
+
+/* -------------------------------------------------------------------------
+ * Restraints & Walls (HarmonicRestraint, UpperWall, LowerWall, combine_walls,
+ * and MovingRestraint) evaluated on GPU using the shared CVSet.
+ * ------------------------------------------------------------------------- */
+plumm_acemd_restraint_t* plumm_acemd_restraint_create(
+    const plumm_acemd_cvset_t* cvset,
+    const double* minima,         /* length dim */
+    const double* maxima,         /* length dim */
+    const int* periodic_per_cv,   /* length dim, 0 or 1 */
+    int64_t report_interval);     /* 0 = no COLVAR logging */
+
+int plumm_acemd_restraint_add_harmonic(plumm_acemd_restraint_t* r, int cv_idx, double center, double k);
+int plumm_acemd_restraint_add_wall(plumm_acemd_restraint_t* r, int cv_idx, int is_upper,
+                                   double at, double kappa, double exp_val, double eps, double offset);
+int plumm_acemd_restraint_add_moving(plumm_acemd_restraint_t* r, int cv_idx, int verse,
+                                     int n_steps, const int64_t* steps,
+                                     const double* at, const double* kappa);
+int plumm_acemd_restraint_finalize(plumm_acemd_restraint_t* r);
+void plumm_acemd_restraint_destroy(plumm_acemd_restraint_t* r);
+
+void* plumm_acemd_restraint_compute_fn(void);
+void* plumm_acemd_restraint_step_fn(void);
+int64_t plumm_acemd_restraint_step_period(const plumm_acemd_restraint_t* r);
+const double* plumm_acemd_restraint_energy_ptr(const plumm_acemd_restraint_t* r);
+
+int plumm_acemd_restraint_get_state(
+    const plumm_acemd_restraint_t* r,
+    double* cvs_out,              /* length dim, optional */
+    double* energy_kJ_out,        /* optional */
+    double* force2_out,           /* optional */
+    double* work_per_term_out,    /* length n_moving_terms, optional */
+    double* total_work_out);      /* optional */
+
+int plumm_acemd_restraint_colvar_stride(const plumm_acemd_restraint_t* r);
+int plumm_acemd_restraint_colvar_count(const plumm_acemd_restraint_t* r);
+int plumm_acemd_restraint_get_colvar(const plumm_acemd_restraint_t* r, double* out, int max_rows);
+void plumm_acemd_restraint_clear_logs(plumm_acemd_restraint_t* r);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  /* PLUMM_ACEMD_H_ */

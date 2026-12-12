@@ -238,3 +238,4 @@ FES
 
 # Compiled PLUMM CV tracker (built from native/)
 src/plumm/_native/
+src/plumm/_acemd/

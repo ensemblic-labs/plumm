@@ -1,0 +1,1816 @@
+#include "PlummAcemdInternal.cuh"
+#include "PlummKernelSet.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace plumm_acemd;
+
+namespace {
+
+thread_local std::string gLastError;
+
+/* =========================================================================
+ * GPU Kernels for OPES & Adaptive-Sigma Tracking
+ * ========================================================================= */
+
+/* Device adaptive-sigma Welford tracker (runs on ACEMD5_BIAS_PHASE_MD inside CUDA graphs).
+ * Deduplicated via *d_last_step so recompute/step0/barostat never double-sample.
+ */
+__global__ void track_adaptive_sigma_kernel(
+    const double* __restrict__ raw_values,
+    const double* __restrict__ minima,
+    const double* __restrict__ widths,
+    int dim, int periodic,
+    const unsigned long long* __restrict__ step_ptr,
+    long long step_offset,
+    double timestep_fs,
+    double update_from_ps,
+    int has_update_until,
+    double update_until_ps,
+    long long stride,
+    long long* __restrict__ d_last_step,
+    long long* __restrict__ d_count,
+    int* __restrict__ d_started,
+    double* __restrict__ d_mean,
+    double* __restrict__ d_m2) {
+  if (threadIdx.x != 0) return;
+  if (!step_ptr) return;
+  const long long cur_step = (long long)(*step_ptr) - step_offset;
+  if (cur_step <= *d_last_step) return;
+  *d_last_step = cur_step;
+
+  const double time_ps = (double)cur_step * timestep_fs * 1e-3;
+  if (time_ps < update_from_ps) return;
+  if (has_update_until && time_ps >= update_until_ps) return;
+
+  if (*d_started == 0) {
+    /* PLUMED skips the first update call in the active window. */
+    *d_started = 1;
+    return;
+  }
+
+  const long long next_count = *d_count + 1;
+  *d_count = next_count;
+  const double tau = (double)(next_count < stride ? next_count : stride);
+  for (int i = 0; i < dim; ++i) {
+    double v = raw_values[i];
+    if (periodic) {
+      double m = fmod(v - minima[i], widths[i]);
+      if (m != 0.0 && ((widths[i] < 0.0) != (m < 0.0))) m += widths[i];
+      v = minima[i] + m;
+    }
+    double d1 = v - d_mean[i];
+    if (periodic) d1 -= widths[i] * floor(d1 / widths[i] + 0.5);
+    const double new_mean = d_mean[i] + d1 / tau;
+    double d2 = v - new_mean;
+    if (periodic) d2 -= widths[i] * floor(d2 / widths[i] + 0.5);
+    d_mean[i] = new_mean;
+    d_m2[i] += d1 * d2;
+  }
+}
+
+/* Direct OPES bias & CV derivatives (dE/d(cv) in kJ/mol/(CV unit)).
+ * d_params: [norm * Zed, prefactor * kT, epsilon, cutoff2, val_at_cutoff].
+ */
+__global__ void eval_direct_opes_kernel(
+    const double* __restrict__ raw_values,
+    const double* __restrict__ widths,
+    const double* __restrict__ kernels,
+    const int* __restrict__ kernel_count_ptr,
+    const double* __restrict__ params,
+    int dim, int periodic,
+    double* __restrict__ dEdcv,
+    double* __restrict__ energy_out,
+    int with_energy,
+    double* __restrict__ last_energy_kJ) {
+  __shared__ double sh_prob[kBlockSize];
+  __shared__ double sh_deriv[3 * kBlockSize];
+
+  const int tid = threadIdx.x;
+  const int count = *kernel_count_ptr;
+  const int stride = 2 * dim + 1;
+
+  double vals[3], w[3];
+  for (int i = 0; i < dim; ++i) {
+    vals[i] = raw_values[i];
+    w[i] = widths[i];
+  }
+  const double cutoff2 = params[3];
+  const double val_at_cutoff = params[4];
+
+  double prob = 0.0;
+  double deriv[3] = {0.0, 0.0, 0.0};
+  for (int k = tid; k < count; k += kBlockSize) {
+    const double* row = kernels + k * stride;
+    double delta[3], q = 0.0;
+    for (int i = 0; i < dim; ++i) {
+      delta[i] = vals[i] - row[i];
+      if (periodic) delta[i] -= w[i] * floor(delta[i] / w[i] + 0.5);
+      const double t = delta[i] / row[dim + i];
+      q += t * t;
+    }
+    if (q >= cutoff2) continue;
+    const double val = row[2 * dim] * (exp(-0.5 * q) - val_at_cutoff);
+    prob += val;
+    for (int i = 0; i < dim; ++i)
+      deriv[i] -= (delta[i] / (row[dim + i] * row[dim + i])) * val;
+  }
+
+  sh_prob[tid] = prob;
+  for (int i = 0; i < dim; ++i) sh_deriv[i * kBlockSize + tid] = deriv[i];
+  __syncthreads();
+
+  for (int step = kBlockSize / 2; step > 0; step >>= 1) {
+    if (tid < step) {
+      sh_prob[tid] += sh_prob[tid + step];
+      for (int i = 0; i < dim; ++i)
+        sh_deriv[i * kBlockSize + tid] += sh_deriv[i * kBlockSize + tid + step];
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    const double norm_zed = params[0];
+    const double prefactor_kT = params[1];
+    const double epsilon = params[2];
+    const double probability = sh_prob[0];
+    const double energy_kJ = prefactor_kT * log(probability / norm_zed + epsilon);
+    *last_energy_kJ = energy_kJ;
+    if (with_energy && energy_out) atomicAdd(energy_out, energy_kJ * kKjToKcal);
+
+    const double denom = probability + norm_zed * epsilon;
+    const double scale_deriv = prefactor_kT / denom;
+    for (int i = 0; i < dim; ++i)
+      dEdcv[i] = sh_deriv[i * kBlockSize] * scale_deriv;
+  }
+}
+
+/* =========================================================================
+ * GPU Kernel for Metadynamics (PLUMED 2.10 stretched-gaussian hills)
+ * Each hill row has stride (dim + 1): [center0..d-1, applied_height].
+ * ========================================================================= */
+constexpr double kMetadCutoff = 6.25;
+constexpr double kMetadExpCutoff = 0.0019304541362277093;  /* exp(-6.25) */
+constexpr double kMetadStretch = 1.0 / (1.0 - kMetadExpCutoff);
+
+__global__ void eval_direct_metad_kernel(
+    const double* __restrict__ raw_values,
+    const double* __restrict__ widths,
+    const double* __restrict__ inv_sigma2,
+    const double* __restrict__ hills,
+    const int* __restrict__ hill_count_ptr,
+    int dim, int periodic,
+    double* __restrict__ dEdcv,
+    double* __restrict__ energy_out,
+    int with_energy,
+    double* __restrict__ last_energy_kJ) {
+  __shared__ double sh_energy[kBlockSize];
+  __shared__ double sh_deriv[3 * kBlockSize];
+
+  const int tid = threadIdx.x;
+  const int count = *hill_count_ptr;
+  const int stride = dim + 1;
+
+  double vals[3], w[3], is2[3];
+  for (int i = 0; i < dim; ++i) {
+    vals[i] = raw_values[i];
+    w[i] = widths[i];
+    is2[i] = inv_sigma2[i];
+  }
+
+  double energy = 0.0;
+  double deriv[3] = {0.0, 0.0, 0.0};
+  for (int k = tid; k < count; k += kBlockSize) {
+    const double* row = hills + k * stride;
+    double delta[3], q = 0.0;
+    for (int i = 0; i < dim; ++i) {
+      delta[i] = vals[i] - row[i];
+      if (periodic) delta[i] -= w[i] * floor(delta[i] / w[i] + 0.5);
+      q += 0.5 * delta[i] * delta[i] * is2[i];
+    }
+    if (q >= kMetadCutoff) continue;
+    const double h_stretch = row[dim] * kMetadStretch;
+    const double eq = exp(-q);
+    energy += h_stretch * (eq - kMetadExpCutoff);
+    const double dscale = -h_stretch * eq;
+    for (int i = 0; i < dim; ++i)
+      deriv[i] += dscale * delta[i] * is2[i];
+  }
+
+  sh_energy[tid] = energy;
+  for (int i = 0; i < dim; ++i) sh_deriv[i * kBlockSize + tid] = deriv[i];
+  __syncthreads();
+
+  for (int step = kBlockSize / 2; step > 0; step >>= 1) {
+    if (tid < step) {
+      sh_energy[tid] += sh_energy[tid + step];
+      for (int i = 0; i < dim; ++i)
+        sh_deriv[i * kBlockSize + tid] += sh_deriv[i * kBlockSize + tid + step];
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    const double total_kJ = sh_energy[0];
+    *last_energy_kJ = total_kJ;
+    if (with_energy && energy_out) atomicAdd(energy_out, total_kJ * kKjToKcal);
+    for (int i = 0; i < dim; ++i) dEdcv[i] = sh_deriv[i * kBlockSize];
+  }
+}
+
+/* =========================================================================
+ * GPU Kernel for Restraints & Walls (Harmonic, UpperWall, LowerWall, Moving)
+ * ========================================================================= */
+
+struct RestraintTermGPU {
+  int cv_idx;
+  int kind;   /* 0 = harmonic, 1 = upper wall, 2 = lower wall, 3 = moving */
+  int verse;  /* for moving: 0 = B, 1 = U, 2 = L */
+  int moving_slot;
+  double p0;  /* harmonic: center; wall: at */
+  double p1;  /* harmonic: k;      wall: kappa */
+  double p2;  /* wall: exp */
+  double p3;  /* wall: eps */
+  double p4;  /* wall: offset */
+};
+
+__global__ void eval_restraints_kernel(
+    const double* __restrict__ raw_values,
+    const double* __restrict__ widths,
+    const int* __restrict__ periodic_per_cv,
+    const RestraintTermGPU* __restrict__ terms,
+    const double* __restrict__ moving_at,
+    const double* __restrict__ moving_kappa,
+    int num_cvs, int num_terms,
+    double* __restrict__ dEdcv,
+    double* __restrict__ energy_out,
+    int with_energy,
+    double* __restrict__ last_energy_kJ) {
+  if (threadIdx.x != 0) return;
+  for (int i = 0; i < num_cvs; ++i) dEdcv[i] = 0.0;
+
+  double total_kJ = 0.0;
+  for (int t = 0; t < num_terms; ++t) {
+    const RestraintTermGPU tr = terms[t];
+    const int cv = tr.cv_idx;
+    const double s = raw_values[cv];
+    const int per = periodic_per_cv[cv];
+    const double w = widths[cv];
+
+    if (tr.kind == 0) {
+      /* Harmonic: 0.5 * k * d^2 */
+      double d = s - tr.p0;
+      if (per) d -= w * floor(d / w + 0.5);
+      total_kJ += 0.5 * tr.p1 * d * d;
+      dEdcv[cv] += tr.p1 * d;
+    } else if (tr.kind == 1 || tr.kind == 2) {
+      /* Upper / Lower Wall */
+      double d = s - tr.p0;
+      if (per) d -= w * floor(d / w + 0.5);
+      const double sign = (tr.kind == 1 ? 1.0 : -1.0);
+      const double scale = (tr.kind == 1 ? (d + tr.p4) / tr.p3 : -(d - tr.p4) / tr.p3);
+      if (scale > 0.0) {
+        total_kJ += tr.p1 * pow(scale, tr.p2);
+        dEdcv[cv] += sign * tr.p1 * tr.p2 * pow(scale, tr.p2 - 1.0) / tr.p3;
+      }
+    } else if (tr.kind == 3) {
+      /* MovingRestraint */
+      const double at = moving_at[tr.moving_slot];
+      const double kappa = moving_kappa[tr.moving_slot];
+      double d = s - at;
+      if (per) d -= w * floor(d / w + 0.5);
+      if ((tr.verse == PLUMM_ACEMD_VERSE_UPPER && d < 0.0) ||
+          (tr.verse == PLUMM_ACEMD_VERSE_LOWER && d > 0.0)) {
+        continue;
+      }
+      total_kJ += 0.5 * kappa * d * d;
+      dEdcv[cv] += kappa * d;
+    }
+  }
+  *last_energy_kJ = total_kJ;
+  if (with_energy && energy_out) atomicAdd(energy_out, total_kJ * kKjToKcal);
+}
+
+}  // namespace
+
+/* =========================================================================
+ * Struct Definitions
+ * ========================================================================= */
+
+struct plumm_acemd_cvset {
+  CVSetSpec spec;
+};
+
+struct plumm_acemd_opes {
+  int dim = 0;
+  int periodic = 0;
+  int explore = 0;
+  double kT = 0.0;
+  double bias_factor = 0.0;
+  double prefactor = 0.0;
+  double epsilon = 0.0;
+  double cutoff2 = 0.0;
+  double val_at_cutoff = 0.0;
+  double threshold2 = 0.0;
+  int adaptive_sigma = 1;
+  int sigma_mode = 0;  /* 0 = specified, 1 = adaptive fluctuation tracker */
+  int64_t adaptive_sigma_stride = 0;
+  std::vector<double> minima, maxima, widths, sigma0, sigma_min;
+  int64_t pace = 500;
+  int64_t report_interval = 500;
+  double update_from_ps = 0.0;
+  int has_update_until = 0;
+  double update_until_ps = 0.0;
+  std::vector<double> excluded_boxes;  /* num_excluded * 2 * dim */
+  int num_excluded = 0;
+
+  /* Extra biases (device pointers to other biases' last_energy_kJ). */
+  std::vector<const double*> extra_energy_ptrs;
+
+  /* GPU CV evaluator */
+  CVSetRuntime cvset;
+
+  /* Estimator state */
+  PlummPlugin::PlummKernelSet kernel_set;
+  double sum_weights = 0.0;
+  double sum_weights_sq = 0.0;
+  double zed = 1.0;
+  int64_t deposition_count = 0;
+  int64_t revision = 0;
+  bool update_started = false;
+  int64_t last_deposited_step = -1;
+
+  /* Adaptive-sigma host shadow state */
+  int64_t adaptive_count = 0;
+  bool adaptive_initialized = false;
+  std::vector<double> adaptive_mean;
+  std::vector<double> adaptive_m2;
+
+  /* Latest observed values */
+  std::vector<double> last_cvs;
+  double last_energy_kJ = 0.0;
+
+  /* Buffered PLUMED logs */
+  std::vector<double> colvar_log;
+  std::vector<double> kernel_log;
+
+  /* Device buffers */
+  double* d_minima = nullptr;
+  double* d_widths = nullptr;
+  double* d_params = nullptr;
+  int* d_kernel_count = nullptr;
+  double* d_kernels = nullptr;
+  int kernel_capacity = 0;
+  double* d_last_energy_kJ = nullptr;
+
+  /* Device adaptive tracker buffers */
+  long long* d_track_last_step = nullptr;
+  long long* d_track_count = nullptr;
+  int* d_track_started = nullptr;
+  double* d_track_mean = nullptr;
+  double* d_track_m2 = nullptr;
+
+  double normalization() const {
+    return explore ? (1.0 + (double)revision) : sum_weights;
+  }
+
+  double neff() const {
+    return (1.0 + sum_weights) * (1.0 + sum_weights) / (1.0 + sum_weights_sq);
+  }
+
+  double rct() const {
+    return kT * std::log(sum_weights / (1.0 + (double)deposition_count));
+  }
+
+  int colvar_stride() const {
+    return dim + (extra_energy_ptrs.empty() ? 6 : 9);
+  }
+
+  double normalize_cv(int i, double v) const {
+    if (periodic) return minima[i] + floor_mod(v - minima[i], widths[i]);
+    return v;
+  }
+
+  bool updates_enabled(double time_ps) const {
+    if (time_ps < update_from_ps) return false;
+    if (has_update_until && time_ps >= update_until_ps) return false;
+    return true;
+  }
+
+  bool is_excluded(const double* values) const {
+    for (int b = 0; b < num_excluded; ++b) {
+      bool inside = true;
+      for (int i = 0; i < dim; ++i) {
+        const double lo = excluded_boxes[2 * (b * dim + i) + 0];
+        const double hi = excluded_boxes[2 * (b * dim + i) + 1];
+        if (!(lo <= values[i] && values[i] < hi)) { inside = false; break; }
+      }
+      if (inside) return true;
+    }
+    return false;
+  }
+
+  bool sync_to_device(cudaStream_t stream) {
+    const int n = kernel_set.size();
+    const int stride = 2 * dim + 1;
+    bool reallocated = false;
+    if (n > kernel_capacity) {
+      int new_cap = std::max(1024, kernel_capacity * 2);
+      while (new_cap < n) new_cap *= 2;
+      if (d_kernels) cudaFree(d_kernels);
+      cudaMalloc(&d_kernels, (size_t)new_cap * stride * sizeof(double));
+      kernel_capacity = new_cap;
+      reallocated = true;
+    }
+    if (n > 0) {
+      cudaMemcpyAsync(d_kernels, kernel_set.rows.data(), (size_t)n * stride * sizeof(double),
+                      cudaMemcpyHostToDevice, stream);
+    }
+    const double h_params[5] = {
+        normalization() * zed,
+        prefactor * kT,
+        epsilon,
+        cutoff2,
+        val_at_cutoff,
+    };
+    cudaMemcpyAsync(d_params, h_params, sizeof(h_params), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_kernel_count, &n, sizeof(int), cudaMemcpyHostToDevice, stream);
+    return reallocated;
+  }
+
+  void pull_tracker(cudaStream_t stream) {
+    if (sigma_mode != 1) return;
+    long long h_count = 0;
+    int h_started = 0;
+    cudaMemcpyAsync(&h_count, d_track_count, sizeof(long long), cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(&h_started, d_track_started, sizeof(int), cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(adaptive_mean.data(), d_track_mean, (size_t)dim * sizeof(double), cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(adaptive_m2.data(), d_track_m2, (size_t)dim * sizeof(double), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    adaptive_count = (int64_t)h_count;
+    update_started = (h_started != 0);
+  }
+
+  void push_tracker_m2(cudaStream_t stream) {
+    if (sigma_mode != 1) return;
+    cudaMemcpyAsync(d_track_m2, adaptive_m2.data(), (size_t)dim * sizeof(double), cudaMemcpyHostToDevice, stream);
+  }
+
+  bool deposit(const double* raw_values, double energy_kJ, double extra_kJ, double time_ps,
+               cudaStream_t stream, bool& reallocated) {
+    double values[3];
+    for (int i = 0; i < dim; ++i) {
+      values[i] = normalize_cv(i, raw_values[i]);
+      if (!std::isfinite(values[i])) {
+        gLastError = "Non-finite CV value during OPES deposition";
+        return false;
+      }
+    }
+    if (is_excluded(values)) return true;
+
+    if (sigma_mode == 1 && adaptive_count < adaptive_sigma_stride && deposition_count == 0) {
+      return true;  /* Warmup incomplete: skip deposition without error. */
+    }
+
+    const double logweight = (energy_kJ + extra_kJ) / kT;
+    const double weight = std::exp(logweight);
+    if (!std::isfinite(weight) || !(weight > 0.0)) {
+      gLastError = "OPES reweighting overflow/underflow";
+      return false;
+    }
+
+    const double neff_root = 1.0 + sum_weights + weight;
+    const double next_neff = (neff_root * neff_root) / (1.0 + sum_weights_sq + weight * weight);
+    const double size = explore ? ((double)deposition_count + 2.0) : next_neff;
+    const double factor = adaptive_sigma ? std::pow(size * (dim + 2.0) / 4.0, -1.0 / (dim + 4.0)) : 1.0;
+
+    double base[3], variance[3], initial[3], sigmas[3];
+    for (int i = 0; i < dim; ++i) base[i] = sigma0[i];
+
+    if (sigma_mode == 1) {
+      if (adaptive_count < adaptive_sigma_stride) {
+        gLastError = "Adaptive sigma warmup is incomplete";
+        return false;
+      }
+      const double divisor = explore ? 1.0 : bias_factor;
+      bool any_min = false, small = false, tiny = false;
+      for (int i = 0; i < dim; ++i) {
+        variance[i] = adaptive_m2[i];
+        if (!adaptive_initialized) variance[i] *= bias_factor;
+        base[i] = std::sqrt(std::max(variance[i], 0.0) / (double)adaptive_count / divisor);
+        any_min = any_min || (sigma_min[i] != 0.0);
+        small = small || (base[i] <= 1e-6);
+        tiny = tiny || (base[i] < 1e-6);
+      }
+      if (!adaptive_initialized) {
+        if (!any_min && small) {
+          gLastError = "Adaptive sigma is too small; provide sigma_min or a longer warmup";
+          return false;
+        }
+        for (int i = 0; i < dim; ++i) initial[i] = std::max(base[i], sigma_min[i]);
+      } else if (!any_min && tiny) {
+        for (int i = 0; i < dim; ++i) sigma_min[i] = 1e-6;
+      }
+      for (int i = 0; i < dim; ++i) base[i] = std::max(base[i], sigma_min[i]);
+    }
+
+    for (int i = 0; i < dim; ++i) sigmas[i] = std::max(base[i] * factor, sigma_min[i]);
+
+    if (sigma_mode == 1 && !adaptive_initialized) {
+      for (int i = 0; i < dim; ++i) {
+        adaptive_m2[i] = variance[i];
+        sigma0[i] = initial[i];
+      }
+      adaptive_initialized = true;
+      push_tracker_m2(stream);
+    }
+
+    double ratio = 1.0;
+    for (int i = 0; i < dim; ++i) ratio *= sigma0[i] / sigmas[i];
+    const double amplitude = (explore ? 1.0 : weight) * ratio;
+
+    double row[7];
+    for (int i = 0; i < dim; ++i) {
+      row[i] = values[i];
+      row[dim + i] = sigmas[i];
+    }
+    row[2 * dim] = amplitude;
+
+    const int old_size = kernel_set.size();
+    const double old_norm = normalization();
+    const double old_zed = zed;
+    sum_weights += weight;
+    sum_weights_sq += weight * weight;
+    revision += 1;
+    deposition_count += 1;
+    const double new_norm = normalization();
+
+    kernel_set.add(row, threshold2, false);
+    PlummPlugin::PlummKernelParameters kp{threshold2, cutoff2, val_at_cutoff, old_norm, new_norm, old_zed};
+    zed = kernel_set.normalization(kp, old_size);
+    if (!std::isfinite(zed) || !(zed > 0.0)) {
+      gLastError = "Non-finite or non-positive OPES Zed";
+      return false;
+    }
+
+    kernel_log.push_back(time_ps);
+    for (int i = 0; i < dim; ++i) kernel_log.push_back(values[i]);
+    for (int i = 0; i < dim; ++i) kernel_log.push_back(sigmas[i]);
+    kernel_log.push_back(amplitude);
+    kernel_log.push_back(logweight);
+
+    reallocated = sync_to_device(stream);
+    return true;
+  }
+
+  void record_colvar(double time_ps, const double* raw_values, double energy_kJ, double extra_kJ) {
+    colvar_log.push_back(time_ps);
+    for (int i = 0; i < dim; ++i) colvar_log.push_back(normalize_cv(i, raw_values[i]));
+    colvar_log.push_back(energy_kJ);
+    colvar_log.push_back(rct());
+    colvar_log.push_back(zed);
+    colvar_log.push_back(neff());
+    colvar_log.push_back((double)kernel_set.size());
+    if (!extra_energy_ptrs.empty()) {
+      colvar_log.push_back(extra_kJ);
+      colvar_log.push_back(energy_kJ + extra_kJ);
+      colvar_log.push_back((energy_kJ + extra_kJ) / kT);
+    }
+  }
+
+  ~plumm_acemd_opes() {
+    auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    freep(d_minima); freep(d_widths); freep(d_params); freep(d_kernel_count);
+    freep(d_kernels); freep(d_last_energy_kJ);
+    freep(d_track_last_step); freep(d_track_count); freep(d_track_started);
+    freep(d_track_mean); freep(d_track_m2);
+  }
+};
+
+/* =========================================================================
+ * Metadynamics Runtime (standard and well-tempered)
+ * ========================================================================= */
+
+struct plumm_acemd_metad {
+  int dim = 0;
+  int periodic = 0;
+  double kT = 0.0;
+  double height = 0.0;
+  double bias_factor = 0.0;  /* <= 0 means standard MetaD */
+  int64_t pace = 500;
+  int64_t report_interval = 500;
+  std::vector<double> minima, maxima, widths, sigmas, inv_sigma2;
+
+  CVSetRuntime cvset;
+
+  /* Hill table: stride = dim + 1 -> [center0..d-1, applied_height] */
+  std::vector<double> hills;
+  int hill_count = 0;
+  int64_t last_deposited_step = -1;
+
+  std::vector<double> last_cvs;
+  double last_energy_kJ = 0.0;
+
+  std::vector<double> colvar_log;  /* stride: dim + 2 */
+  std::vector<double> hills_log;   /* stride: 2*dim + 3 */
+
+  double* d_widths = nullptr;
+  double* d_inv_sigma2 = nullptr;
+  double* d_hills = nullptr;
+  int* d_hill_count = nullptr;
+  int hill_capacity = 0;
+  double* d_last_energy_kJ = nullptr;
+
+  double normalize_cv(int i, double v) const {
+    if (periodic) return minima[i] + floor_mod(v - minima[i], widths[i]);
+    return v;
+  }
+
+  bool append_hill(const double* center, double applied_height, double time_ps,
+                   cudaStream_t stream, bool& reallocated) {
+    double vals[3];
+    for (int i = 0; i < dim; ++i) {
+      vals[i] = normalize_cv(i, center[i]);
+      if (!std::isfinite(vals[i])) {
+        gLastError = "Non-finite CV value during Metadynamics deposition";
+        return false;
+      }
+    }
+    const int stride = dim + 1;
+    for (int i = 0; i < dim; ++i) hills.push_back(vals[i]);
+    hills.push_back(applied_height);
+    const int idx = hill_count;
+    hill_count += 1;
+
+    reallocated = false;
+    if (hill_count > hill_capacity) {
+      int new_cap = std::max(4096, hill_capacity * 2);
+      while (new_cap < hill_count) new_cap *= 2;
+      if (d_hills) cudaFree(d_hills);
+      if (cudaMalloc(&d_hills, (size_t)new_cap * stride * sizeof(double)) != cudaSuccess) {
+        gLastError = "CUDA allocation failed growing Metadynamics hill buffer";
+        return false;
+      }
+      hill_capacity = new_cap;
+      reallocated = true;
+      cudaMemcpyAsync(d_hills, hills.data(), (size_t)hill_count * stride * sizeof(double),
+                      cudaMemcpyHostToDevice, stream);
+    } else {
+      cudaMemcpyAsync(d_hills + (size_t)idx * stride, hills.data() + (size_t)idx * stride,
+                      (size_t)stride * sizeof(double), cudaMemcpyHostToDevice, stream);
+    }
+    cudaMemcpyAsync(d_hill_count, &hill_count, sizeof(int), cudaMemcpyHostToDevice, stream);
+
+    const double scale = (bias_factor > 1.0) ? (bias_factor / (bias_factor - 1.0)) : 1.0;
+    const double biasf_col = (bias_factor > 1.0) ? bias_factor : -1.0;
+    hills_log.push_back(time_ps);
+    for (int i = 0; i < dim; ++i) hills_log.push_back(vals[i]);
+    for (int i = 0; i < dim; ++i) hills_log.push_back(sigmas[i]);
+    hills_log.push_back(applied_height * scale);
+    hills_log.push_back(biasf_col);
+    return true;
+  }
+
+  void record_colvar(double time_ps, const double* raw_values, double energy_kJ) {
+    colvar_log.push_back(time_ps);
+    for (int i = 0; i < dim; ++i) colvar_log.push_back(normalize_cv(i, raw_values[i]));
+    colvar_log.push_back(energy_kJ);
+  }
+
+  ~plumm_acemd_metad() {
+    auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    freep(d_widths); freep(d_inv_sigma2); freep(d_hills); freep(d_hill_count); freep(d_last_energy_kJ);
+  }
+};
+
+/* =========================================================================
+ * Restraint & Wall Runtime (Harmonic, UpperWall, LowerWall, MovingRestraint)
+ * ========================================================================= */
+
+struct MovingSchedule {
+  int cv_idx = 0;
+  int verse = 0;
+  std::vector<int64_t> steps;
+  std::vector<double> at;
+  std::vector<double> kappa;
+};
+
+struct plumm_acemd_restraint {
+  int dim = 0;
+  std::vector<double> minima, maxima, widths;
+  std::vector<int> periodic_per_cv;
+  int64_t report_interval = 0;
+  bool finalized = false;
+
+  CVSetRuntime cvset;
+  std::vector<RestraintTermGPU> terms;
+  std::vector<MovingSchedule> moving;
+
+  /* MovingRestraint host state (exact PLUMED trapezoidal work). */
+  bool has_old = false;
+  std::vector<double> old_at, old_kappa, old_f, old_dpotdk;
+  std::vector<double> cur_at, cur_kappa, cur_f, cur_dpotdk, work;
+  std::vector<double> last_cvs;
+  double last_energy_kJ = 0.0;
+  double last_force2 = 0.0;
+  int64_t last_evaluated_step = -1;
+
+  std::vector<double> colvar_log;
+
+  /* Device buffers */
+  double* d_widths = nullptr;
+  int* d_periodic = nullptr;
+  RestraintTermGPU* d_terms = nullptr;
+  double* d_moving_at = nullptr;
+  double* d_moving_kappa = nullptr;
+  double* d_last_energy_kJ = nullptr;
+
+  double diff_cv(int cv, double a, double b) const {
+    double d = b - a;
+    if (periodic_per_cv[cv]) d -= widths[cv] * std::floor(d / widths[cv] + 0.5);
+    return d;
+  }
+
+  double normalize_cv(int cv, double v) const {
+    if (periodic_per_cv[cv]) return minima[cv] + floor_mod(v - minima[cv], widths[cv]);
+    return v;
+  }
+
+  void eval_schedule(int m_idx, int64_t now, double& at_out, double& kappa_out) const {
+    const auto& ms = moving[m_idx];
+    const auto& st = ms.steps;
+    if (now <= st.front()) {
+      at_out = ms.at.front();
+      kappa_out = ms.kappa.front();
+      return;
+    }
+    if (now >= st.back()) {
+      at_out = ms.at.back();
+      kappa_out = ms.kappa.back();
+      return;
+    }
+    size_t i = 1;
+    while (i + 1 < st.size() && now >= st[i]) ++i;
+    const double c2 = (double)(now - st[i - 1]) / (double)(st[i] - st[i - 1]);
+    const double c1 = 1.0 - c2;
+    kappa_out = c1 * ms.kappa[i - 1] + c2 * ms.kappa[i];
+    const double a1 = ms.at[i - 1], a2 = ms.at[i];
+    at_out = c1 * a1 + c2 * (a1 + diff_cv(ms.cv_idx, a1, a2));
+  }
+
+  int colvar_stride() const {
+    if (!moving.empty()) {
+      /* time, cvs..., bias, force2, (cntr, work, kappa) per moving term, total_work */
+      return 1 + dim + 2 + 3 * (int)moving.size() + 1;
+    }
+    /* Static restraint/wall: time, cvs..., bias */
+    return 1 + dim + 1;
+  }
+
+  ~plumm_acemd_restraint() {
+    auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    freep(d_widths); freep(d_periodic); freep(d_terms);
+    freep(d_moving_at); freep(d_moving_kappa); freep(d_last_energy_kJ);
+  }
+};
+
+/* =========================================================================
+ * ACEMD Hook Callbacks
+ * ========================================================================= */
+
+namespace {
+
+void opes_compute_callback(const acemd5_bias_context* ctx, void* user_data) {
+  auto* b = static_cast<plumm_acemd_opes_t*>(user_data);
+  if (!b || !ctx) return;
+  cudaStream_t stream = static_cast<cudaStream_t>(ctx->stream);
+
+  b->cvset.evaluate(ctx, stream);
+
+  if (b->sigma_mode == 1 && ctx->phase == ACEMD5_BIAS_PHASE_MD) {
+    track_adaptive_sigma_kernel<<<1, 1, 0, stream>>>(
+        b->cvset.d_raw_values, b->d_minima, b->d_widths, b->dim, b->periodic,
+        ctx->step_ptr, ctx->step_offset, ctx->timestep_fs,
+        b->update_from_ps, b->has_update_until, b->update_until_ps,
+        (long long)b->adaptive_sigma_stride,
+        b->d_track_last_step, b->d_track_count, b->d_track_started,
+        b->d_track_mean, b->d_track_m2);
+  }
+
+  eval_direct_opes_kernel<<<1, kBlockSize, 0, stream>>>(
+      b->cvset.d_raw_values, b->d_widths, b->d_kernels, b->d_kernel_count, b->d_params,
+      b->dim, b->periodic, b->cvset.d_derivs, ctx->energy_out, ctx->with_energy,
+      b->d_last_energy_kJ);
+
+  b->cvset.scatter_forces(ctx, stream);
+}
+
+int opes_step_callback(int64_t step, const acemd5_bias_context* ctx, void* user_data) {
+  auto* b = static_cast<plumm_acemd_opes_t*>(user_data);
+  if (!b || !ctx) return -1;
+  cudaStream_t stream = static_cast<cudaStream_t>(ctx->stream);
+
+  cudaMemcpyAsync(b->last_cvs.data(), b->cvset.d_raw_values, (size_t)b->dim * sizeof(double),
+                  cudaMemcpyDeviceToHost, stream);
+  cudaMemcpyAsync(&b->last_energy_kJ, b->d_last_energy_kJ, sizeof(double),
+                  cudaMemcpyDeviceToHost, stream);
+
+  double extra_kJ = 0.0;
+  std::vector<double> extra_vals(b->extra_energy_ptrs.size(), 0.0);
+  for (size_t i = 0; i < b->extra_energy_ptrs.size(); ++i) {
+    cudaMemcpyAsync(&extra_vals[i], b->extra_energy_ptrs[i], sizeof(double),
+                    cudaMemcpyDeviceToHost, stream);
+  }
+  if (cudaStreamSynchronize(stream) != cudaSuccess) {
+    gLastError = "CUDA error downloading OPES CV/energy state";
+    return -1;
+  }
+  for (double v : extra_vals) extra_kJ += v;
+
+  const double time_ps = (double)step * ctx->timestep_fs * 1e-3;
+  int flags = ACEMD5_BIAS_STEP_OK;
+
+  if (ctx->phase == ACEMD5_BIAS_PHASE_STEP0) {
+    if (b->updates_enabled(time_ps)) {
+      b->update_started = true;
+      if (b->sigma_mode == 1) {
+        int one = 1;
+        long long zero_step = 0;
+        cudaMemcpyAsync(b->d_track_started, &one, sizeof(int), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(b->d_track_last_step, &zero_step, sizeof(long long), cudaMemcpyHostToDevice, stream);
+        cudaStreamSynchronize(stream);
+      }
+    }
+    b->record_colvar(time_ps, b->last_cvs.data(), b->last_energy_kJ, extra_kJ);
+    return flags;
+  }
+
+  if (b->sigma_mode == 1) b->pull_tracker(stream);
+
+  const bool do_deposit = (b->pace > 0 && step > 0 && (step % b->pace == 0));
+  const bool do_report = (b->report_interval > 0 && (step % b->report_interval == 0));
+
+  if (b->updates_enabled(time_ps)) {
+    if (!b->update_started) {
+      b->update_started = true;
+    } else if (do_deposit && step > b->last_deposited_step) {
+      const int64_t prev_dep = b->deposition_count;
+      bool reallocated = false;
+      if (!b->deposit(b->last_cvs.data(), b->last_energy_kJ, extra_kJ, time_ps, stream, reallocated))
+        return -1;
+      if (b->deposition_count > prev_dep) {
+        b->last_deposited_step = step;
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+          gLastError = "CUDA error uploading updated OPES kernels";
+          return -1;
+        }
+        flags |= ACEMD5_BIAS_STEP_RECOMPUTE_FORCES;
+        if (reallocated) flags |= ACEMD5_BIAS_STEP_DROP_GRAPHS;
+      }
+    }
+  }
+
+  if (do_report) {
+    b->record_colvar(time_ps, b->last_cvs.data(), b->last_energy_kJ, extra_kJ);
+  }
+  return flags;
+}
+
+void metad_compute_callback(const acemd5_bias_context* ctx, void* user_data) {
+  auto* b = static_cast<plumm_acemd_metad_t*>(user_data);
+  if (!b || !ctx) return;
+  cudaStream_t stream = static_cast<cudaStream_t>(ctx->stream);
+
+  b->cvset.evaluate(ctx, stream);
+
+  eval_direct_metad_kernel<<<1, kBlockSize, 0, stream>>>(
+      b->cvset.d_raw_values, b->d_widths, b->d_inv_sigma2, b->d_hills, b->d_hill_count,
+      b->dim, b->periodic, b->cvset.d_derivs, ctx->energy_out, ctx->with_energy,
+      b->d_last_energy_kJ);
+
+  b->cvset.scatter_forces(ctx, stream);
+}
+
+int metad_step_callback(int64_t step, const acemd5_bias_context* ctx, void* user_data) {
+  auto* b = static_cast<plumm_acemd_metad_t*>(user_data);
+  if (!b || !ctx) return -1;
+  cudaStream_t stream = static_cast<cudaStream_t>(ctx->stream);
+
+  cudaMemcpyAsync(b->last_cvs.data(), b->cvset.d_raw_values, (size_t)b->dim * sizeof(double),
+                  cudaMemcpyDeviceToHost, stream);
+  cudaMemcpyAsync(&b->last_energy_kJ, b->d_last_energy_kJ, sizeof(double),
+                  cudaMemcpyDeviceToHost, stream);
+  if (cudaStreamSynchronize(stream) != cudaSuccess) {
+    gLastError = "CUDA error downloading Metadynamics CV/energy state";
+    return -1;
+  }
+
+  const double time_ps = (double)step * ctx->timestep_fs * 1e-3;
+  int flags = ACEMD5_BIAS_STEP_OK;
+
+  if (ctx->phase == ACEMD5_BIAS_PHASE_STEP0) {
+    b->record_colvar(time_ps, b->last_cvs.data(), b->last_energy_kJ);
+    return flags;
+  }
+
+  const bool do_report = (b->report_interval > 0 && (step % b->report_interval == 0));
+  const bool do_deposit = (b->pace > 0 && step > 0 && (step % b->pace == 0));
+
+  if (do_report) {
+    b->record_colvar(time_ps, b->last_cvs.data(), b->last_energy_kJ);
+  }
+  if (do_deposit && step > b->last_deposited_step) {
+    double h = b->height;
+    if (b->bias_factor > 1.0)
+      h *= std::exp(-b->last_energy_kJ / (b->kT * (b->bias_factor - 1.0)));
+    bool reallocated = false;
+    if (!b->append_hill(b->last_cvs.data(), h, time_ps, stream, reallocated)) return -1;
+    b->last_deposited_step = step;
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+      gLastError = "CUDA error uploading Metadynamics hill";
+      return -1;
+    }
+    flags |= ACEMD5_BIAS_STEP_RECOMPUTE_FORCES;
+    if (reallocated) flags |= ACEMD5_BIAS_STEP_DROP_GRAPHS;
+  }
+  return flags;
+}
+
+void restraint_compute_callback(const acemd5_bias_context* ctx, void* user_data) {
+  auto* r = static_cast<plumm_acemd_restraint_t*>(user_data);
+  if (!r || !ctx || !r->finalized) return;
+  cudaStream_t stream = static_cast<cudaStream_t>(ctx->stream);
+
+  r->cvset.evaluate(ctx, stream);
+
+  eval_restraints_kernel<<<1, 1, 0, stream>>>(
+      r->cvset.d_raw_values, r->d_widths, r->d_periodic, r->d_terms,
+      r->d_moving_at, r->d_moving_kappa, r->dim, (int)r->terms.size(),
+      r->cvset.d_derivs, ctx->energy_out, ctx->with_energy, r->d_last_energy_kJ);
+
+  r->cvset.scatter_forces(ctx, stream);
+}
+
+int restraint_step_callback(int64_t step, const acemd5_bias_context* ctx, void* user_data) {
+  auto* r = static_cast<plumm_acemd_restraint_t*>(user_data);
+  if (!r || !ctx) return -1;
+  cudaStream_t stream = static_cast<cudaStream_t>(ctx->stream);
+
+  cudaMemcpyAsync(r->last_cvs.data(), r->cvset.d_raw_values, (size_t)r->dim * sizeof(double),
+                  cudaMemcpyDeviceToHost, stream);
+  cudaMemcpyAsync(&r->last_energy_kJ, r->d_last_energy_kJ, sizeof(double),
+                  cudaMemcpyDeviceToHost, stream);
+  if (cudaStreamSynchronize(stream) != cudaSuccess) {
+    gLastError = "CUDA error downloading restraint CV/energy state";
+    return -1;
+  }
+
+  const double time_ps = (double)step * ctx->timestep_fs * 1e-3;
+  int flags = ACEMD5_BIAS_STEP_OK;
+
+  if (!r->moving.empty() && step != r->last_evaluated_step) {
+    const size_t nm = r->moving.size();
+    bool params_changed = false;
+    double energy_moving = 0.0, force2 = 0.0;
+    std::vector<double> new_at(nm), new_kappa(nm);
+    for (size_t m = 0; m < nm; ++m) {
+      r->eval_schedule((int)m, step, new_at[m], new_kappa[m]);
+      if (new_at[m] != r->cur_at[m] || new_kappa[m] != r->cur_kappa[m]) params_changed = true;
+    }
+
+    /* PLUMED MovingRestraint::calculate */
+    if (!r->moving.empty() && step <= r->moving[0].steps.front()) {
+      if (!r->has_old) {
+        r->old_f.assign(nm, 0.0);
+        r->old_dpotdk.assign(nm, 0.0);
+      }
+      r->old_at = new_at;
+      r->old_kappa = new_kappa;
+      r->has_old = true;
+    }
+
+    for (size_t m = 0; m < nm; ++m) {
+      const int cv = r->moving[m].cv_idx;
+      const double cv_norm = r->normalize_cv(cv, r->last_cvs[cv]);
+      const double d = r->diff_cv(cv, new_at[m], cv_norm);
+      r->cur_f[m] = -new_kappa[m] * d;
+      if ((r->moving[m].verse == PLUMM_ACEMD_VERSE_UPPER && d < 0.0) ||
+          (r->moving[m].verse == PLUMM_ACEMD_VERSE_LOWER && d > 0.0)) {
+        continue;
+      }
+      r->cur_dpotdk[m] = 0.5 * d * d;
+      if (r->has_old) {
+        r->work[m] += 0.5 * (r->old_f[m] + r->cur_f[m]) * (new_at[m] - r->old_at[m]) +
+                      0.5 * (r->cur_dpotdk[m] + r->old_dpotdk[m]) * (new_kappa[m] - r->old_kappa[m]);
+      }
+      energy_moving += 0.5 * new_kappa[m] * d * d;
+      force2 += r->cur_f[m] * r->cur_f[m];
+    }
+    r->old_at = new_at;
+    r->old_kappa = new_kappa;
+    r->old_f = r->cur_f;
+    r->old_dpotdk = r->cur_dpotdk;
+    r->has_old = true;
+    r->cur_at = new_at;
+    r->cur_kappa = new_kappa;
+    r->last_force2 = force2;
+    r->last_evaluated_step = step;
+
+    if (params_changed) {
+      cudaMemcpyAsync(r->d_moving_at, r->cur_at.data(), nm * sizeof(double), cudaMemcpyHostToDevice, stream);
+      cudaMemcpyAsync(r->d_moving_kappa, r->cur_kappa.data(), nm * sizeof(double), cudaMemcpyHostToDevice, stream);
+      cudaStreamSynchronize(stream);
+      flags |= ACEMD5_BIAS_STEP_RECOMPUTE_FORCES;
+    }
+
+    if (r->report_interval > 0 && (step % r->report_interval == 0)) {
+      r->colvar_log.push_back(time_ps);
+      for (int i = 0; i < r->dim; ++i) r->colvar_log.push_back(r->normalize_cv(i, r->last_cvs[i]));
+      r->colvar_log.push_back(energy_moving);
+      r->colvar_log.push_back(force2);
+      double total_w = 0.0;
+      for (size_t m = 0; m < nm; ++m) {
+        r->colvar_log.push_back(r->cur_at[m]);
+        r->colvar_log.push_back(r->work[m]);
+        r->colvar_log.push_back(r->cur_kappa[m]);
+        total_w += r->work[m];
+      }
+      r->colvar_log.push_back(total_w);
+    }
+  } else if (r->report_interval > 0 && (step % r->report_interval == 0)) {
+    r->colvar_log.push_back(time_ps);
+    for (int i = 0; i < r->dim; ++i) r->colvar_log.push_back(r->normalize_cv(i, r->last_cvs[i]));
+    r->colvar_log.push_back(r->last_energy_kJ);
+  }
+  return flags;
+}
+
+}  // namespace
+
+/* =========================================================================
+ * C API Exports
+ * ========================================================================= */
+
+extern "C" {
+
+const char* plumm_acemd_last_error(void) { return gLastError.c_str(); }
+
+/* ---- CVSet Builder ---- */
+
+plumm_acemd_cvset_t* plumm_acemd_cvset_create(void) { return new plumm_acemd_cvset(); }
+
+void plumm_acemd_cvset_destroy(plumm_acemd_cvset_t* cvset) { delete cvset; }
+
+int plumm_acemd_cvset_add_distance(plumm_acemd_cvset_t* cvset, int a, int b, int pbc) {
+  if (!cvset) return -1;
+  const int idx = cvset->spec.num_cvs++;
+  cvset->spec.simple_info.insert(cvset->spec.simple_info.end(), {idx, PLUMM_ACEMD_CV_DISTANCE, pbc ? 1 : 0});
+  cvset->spec.simple_atoms.insert(cvset->spec.simple_atoms.end(), {a, b, -1, -1});
+  return idx;
+}
+
+int plumm_acemd_cvset_add_angle(plumm_acemd_cvset_t* cvset, int a, int b, int c, int pbc) {
+  if (!cvset) return -1;
+  const int idx = cvset->spec.num_cvs++;
+  cvset->spec.simple_info.insert(cvset->spec.simple_info.end(), {idx, PLUMM_ACEMD_CV_ANGLE, pbc ? 1 : 0});
+  cvset->spec.simple_atoms.insert(cvset->spec.simple_atoms.end(), {a, b, c, -1});
+  return idx;
+}
+
+int plumm_acemd_cvset_add_torsion(plumm_acemd_cvset_t* cvset, int a, int b, int c, int d, int pbc) {
+  if (!cvset) return -1;
+  const int idx = cvset->spec.num_cvs++;
+  cvset->spec.simple_info.insert(cvset->spec.simple_info.end(), {idx, PLUMM_ACEMD_CV_TORSION, pbc ? 1 : 0});
+  cvset->spec.simple_atoms.insert(cvset->spec.simple_atoms.end(), {a, b, c, d});
+  return idx;
+}
+
+int plumm_acemd_cvset_add_rg(plumm_acemd_cvset_t* cvset, const int* atoms, int n, int squared) {
+  if (!cvset || !atoms || n <= 0) return -1;
+  const int idx = cvset->spec.num_cvs++;
+  const int begin = (int)cvset->spec.group_particles.size();
+  for (int i = 0; i < n; ++i) {
+    cvset->spec.group_particles.push_back(atoms[i]);
+    cvset->spec.group_entry_cv.push_back(idx);
+    cvset->spec.group_weights.push_back(1.0);
+    cvset->spec.group_extra.insert(cvset->spec.group_extra.end(), {0.0, 0.0, 0.0, 0.0});
+  }
+  const int end = (int)cvset->spec.group_particles.size();
+  cvset->spec.group_info.insert(cvset->spec.group_info.end(),
+                                {begin, end, end, idx, PLUMM_ACEMD_CV_RADIUS_OF_GYRATION, squared ? 1 : 0});
+  return idx;
+}
+
+int plumm_acemd_cvset_add_centroid_distance(
+    plumm_acemd_cvset_t* cvset,
+    const int* g1_atoms, const double* g1_weights, int n1,
+    const int* g2_atoms, const double* g2_weights, int n2, int pbc) {
+  if (!cvset || !g1_atoms || !g1_weights || !g2_atoms || !g2_weights || n1 <= 0 || n2 <= 0) return -1;
+  const int idx = cvset->spec.num_cvs++;
+  const int begin = (int)cvset->spec.group_particles.size();
+  for (int i = 0; i < n1; ++i) {
+    cvset->spec.group_particles.push_back(g1_atoms[i]);
+    cvset->spec.group_entry_cv.push_back(idx);
+    cvset->spec.group_weights.push_back(g1_weights[i]);
+    cvset->spec.group_extra.insert(cvset->spec.group_extra.end(), {0.0, 0.0, 0.0, 0.0});
+  }
+  const int split = (int)cvset->spec.group_particles.size();
+  for (int i = 0; i < n2; ++i) {
+    cvset->spec.group_particles.push_back(g2_atoms[i]);
+    cvset->spec.group_entry_cv.push_back(idx);
+    cvset->spec.group_weights.push_back(g2_weights[i]);
+    cvset->spec.group_extra.insert(cvset->spec.group_extra.end(), {0.0, 0.0, 0.0, 0.0});
+  }
+  const int end = (int)cvset->spec.group_particles.size();
+  cvset->spec.group_info.insert(cvset->spec.group_info.end(),
+                                {begin, split, end, idx, PLUMM_ACEMD_CV_CENTROID_DISTANCE, pbc ? 1 : 0});
+  return idx;
+}
+
+int plumm_acemd_cvset_add_rmsd(plumm_acemd_cvset_t* cvset, const int* atoms, const double* ref_xyz_nm, int n) {
+  if (!cvset || !atoms || !ref_xyz_nm || n <= 0) return -1;
+  const int idx = cvset->spec.num_cvs++;
+  double cx = 0.0, cy = 0.0, cz = 0.0;
+  for (int i = 0; i < n; ++i) {
+    cx += ref_xyz_nm[3 * i + 0];
+    cy += ref_xyz_nm[3 * i + 1];
+    cz += ref_xyz_nm[3 * i + 2];
+  }
+  cx /= n; cy /= n; cz /= n;
+  double sum_sq = 0.0;
+  for (int i = 0; i < n; ++i) {
+    const double rx = ref_xyz_nm[3 * i + 0] - cx;
+    const double ry = ref_xyz_nm[3 * i + 1] - cy;
+    const double rz = ref_xyz_nm[3 * i + 2] - cz;
+    cvset->spec.rmsd_particles.push_back(atoms[i]);
+    cvset->spec.rmsd_entry_cv.push_back(idx);
+    cvset->spec.rmsd_ref.insert(cvset->spec.rmsd_ref.end(), {rx, ry, rz});
+    sum_sq += rx * rx + ry * ry + rz * rz;
+  }
+  cvset->spec.rmsd_starts.push_back((int)cvset->spec.rmsd_particles.size());
+  cvset->spec.rmsd_cv.push_back(idx);
+  cvset->spec.rmsd_ref_sum.push_back(sum_sq);
+  return idx;
+}
+
+int plumm_acemd_cvset_add_plumed_rmsd(
+    plumm_acemd_cvset_t* cvset, const int* atoms, const double* ref_xyz_nm,
+    const double* align_weights, const double* displace_weights, int n,
+    int optimal, int squared, int pbc) {
+  if (!cvset || !atoms || !ref_xyz_nm || !align_weights || !displace_weights || n <= 0) return -1;
+  const int idx = cvset->spec.num_cvs++;
+  double sum_a = 0.0, sum_d = 0.0;
+  for (int i = 0; i < n; ++i) { sum_a += align_weights[i]; sum_d += displace_weights[i]; }
+  std::vector<double> a(n, 1.0 / n), w(n, 1.0 / n);
+  if (sum_a > std::numeric_limits<double>::epsilon())
+    for (int i = 0; i < n; ++i) a[i] = align_weights[i] / sum_a;
+  if (sum_d > std::numeric_limits<double>::epsilon())
+    for (int i = 0; i < n; ++i) w[i] = displace_weights[i] / sum_d;
+  const bool equal = (a == w);
+
+  double cx = 0.0, cy = 0.0, cz = 0.0;
+  for (int i = 0; i < n; ++i) {
+    cx += ref_xyz_nm[3 * i + 0] * a[i];
+    cy += ref_xyz_nm[3 * i + 1] * a[i];
+    cz += ref_xyz_nm[3 * i + 2] * a[i];
+  }
+  const int begin = (int)cvset->spec.group_particles.size();
+  for (int i = 0; i < n; ++i) {
+    cvset->spec.group_particles.push_back(atoms[i]);
+    cvset->spec.group_entry_cv.push_back(idx);
+    cvset->spec.group_weights.push_back(a[i]);
+    cvset->spec.group_extra.insert(cvset->spec.group_extra.end(),
+                                   {ref_xyz_nm[3 * i + 0] - cx, ref_xyz_nm[3 * i + 1] - cy,
+                                    ref_xyz_nm[3 * i + 2] - cz, w[i]});
+  }
+  const int end = (int)cvset->spec.group_particles.size();
+  const int flag = (optimal ? 1 : 0) | (squared ? 2 : 0) | (equal ? 4 : 0) | (pbc ? 8 : 0);
+  cvset->spec.group_info.insert(cvset->spec.group_info.end(),
+                                {begin, end, end, idx, PLUMM_ACEMD_CV_PLUMED_RMSD, flag});
+  return idx;
+}
+
+int plumm_acemd_cvset_add_switching_sum(
+    plumm_acemd_cvset_t* cvset,
+    const int* particles, int n_particles,
+    const int* center_starts, int n_centers,
+    const int* center_members, const double* center_weights, int n_center_members,
+    const double* switches_raw, int n_switches,
+    const int* pairs, const int* pair_switches,
+    const double* pair_weights, const double* pair_references, int n_pairs,
+    int pbc, int squared_distance, int cmdist) {
+  if (!cvset || !particles || n_particles <= 0 || !switches_raw || n_switches <= 0) return -1;
+  const int idx = cvset->spec.num_cvs++;
+  const int particle_base = (int)cvset->spec.sw_particles.size();
+  const int center_base = (int)(cvset->spec.sw_center_info.size() / 3);
+  const int member_base = (int)cvset->spec.sw_center_members.size();
+  const int switch_base = (int)(cvset->spec.sw_switches.size() / kSwitchSize);
+  const int pair_base = (int)(cvset->spec.sw_pairs.size() / 2);
+
+  for (int i = 0; i < n_particles; ++i) {
+    cvset->spec.sw_particles.push_back(particles[i]);
+    cvset->spec.sw_entry_cv.push_back(idx);
+  }
+  for (int c = 0; c < n_centers; ++c) {
+    const int b = center_starts[c], e = center_starts[c + 1];
+    double wsum = 0.0;
+    for (int j = b; j < e; ++j) wsum += center_weights[j];
+    const double inv_wsum = (wsum > 0.0) ? (1.0 / wsum) : (1.0 / std::max(1, e - b));
+    cvset->spec.sw_center_info.insert(cvset->spec.sw_center_info.end(),
+                                      {member_base + b, member_base + e, pbc ? 1 : 0});
+    for (int j = b; j < e; ++j) {
+      cvset->spec.sw_center_members.push_back(particle_base + center_members[j]);
+      cvset->spec.sw_center_weights.push_back(wsum > 0.0 ? center_weights[j] * inv_wsum : inv_wsum);
+      cvset->spec.sw_member_center.push_back(center_base + c);
+    }
+  }
+  for (int s = 0; s < n_switches; ++s) {
+    const double r0 = switches_raw[5 * s + 0];
+    const double d0 = switches_raw[5 * s + 1];
+    const int nn = (int)std::llround(switches_raw[5 * s + 2]);
+    const int mm = (int)std::llround(switches_raw[5 * s + 3]);
+    const double dmax = switches_raw[5 * s + 4];
+    auto sw = prepare_switch(r0, d0, nn, mm, dmax);
+    cvset->spec.sw_switches.insert(cvset->spec.sw_switches.end(), sw.begin(), sw.end());
+  }
+  for (int k = 0; k < n_pairs; ++k) {
+    const int a = pairs[2 * k + 0], b = pairs[2 * k + 1];
+    const int ga = (a >= 0) ? (particle_base + a) : (-(center_base + (-a - 1)) - 1);
+    const int gb = (b >= 0) ? (particle_base + b) : (-(center_base + (-b - 1)) - 1);
+    cvset->spec.sw_pairs.push_back(ga);
+    cvset->spec.sw_pairs.push_back(gb);
+    cvset->spec.sw_pair_switch.push_back(switch_base + pair_switches[k]);
+    cvset->spec.sw_pair_terms.push_back(pair_weights[k]);
+    cvset->spec.sw_pair_terms.push_back(pair_references[k]);
+  }
+  SwitchingCVSpec sc;
+  sc.cv_idx = idx;
+  sc.particle_start = particle_base;
+  sc.num_particles = n_particles;
+  sc.pair_start = pair_base;
+  sc.num_pairs = n_pairs;
+  sc.flags = (pbc ? 1 : 0) | (squared_distance ? 2 : 0) | (cmdist ? 4 : 0);
+  cvset->spec.sw_cvs.push_back(sc);
+  return idx;
+}
+
+/* ---- OPES ---- */
+
+plumm_acemd_opes_t* plumm_acemd_opes_create_from_cvset(
+    const plumm_acemd_cvset_t* cvset,
+    const double* minima, const double* maxima, int periodic, int explore,
+    double kT, double bias_factor, double prefactor, double epsilon,
+    double cutoff2, double val_at_cutoff, double threshold2,
+    int adaptive_sigma, int sigma_mode, int64_t adaptive_sigma_stride,
+    const double* sigma0, const double* sigma_min, double initial_weight,
+    int64_t pace, int64_t report_interval,
+    double update_from_ps, int has_update_until, double update_until_ps,
+    const double* excluded_boxes, int num_excluded) {
+  if (!cvset) { gLastError = "null cvset"; return nullptr; }
+  const int dim = cvset->spec.num_cvs;
+  if (dim < 1 || dim > 3) { gLastError = "OPES requires 1 to 3 CVs"; return nullptr; }
+
+  auto* b = new plumm_acemd_opes();
+  b->dim = dim;
+  b->periodic = periodic ? 1 : 0;
+  b->explore = explore ? 1 : 0;
+  b->kT = kT;
+  b->bias_factor = bias_factor;
+  b->prefactor = prefactor;
+  b->epsilon = epsilon;
+  b->cutoff2 = cutoff2;
+  b->val_at_cutoff = val_at_cutoff;
+  b->threshold2 = threshold2;
+  b->adaptive_sigma = adaptive_sigma ? 1 : 0;
+  b->sigma_mode = sigma_mode ? 1 : 0;
+  b->adaptive_sigma_stride = adaptive_sigma_stride;
+  b->pace = pace;
+  b->report_interval = report_interval;
+  b->update_from_ps = update_from_ps;
+  b->has_update_until = has_update_until ? 1 : 0;
+  b->update_until_ps = update_until_ps;
+  b->num_excluded = num_excluded;
+  if (num_excluded > 0 && excluded_boxes)
+    b->excluded_boxes.assign(excluded_boxes, excluded_boxes + (size_t)(2 * dim * num_excluded));
+
+  b->minima.assign(minima, minima + dim);
+  b->maxima.assign(maxima, maxima + dim);
+  b->widths.resize(dim);
+  for (int i = 0; i < dim; ++i) b->widths[i] = maxima[i] - minima[i];
+  b->sigma0.assign(sigma0, sigma0 + dim);
+  b->sigma_min.assign(sigma_min, sigma_min + dim);
+
+  if (!b->cvset.init(cvset->spec, gLastError)) { delete b; return nullptr; }
+
+  b->kernel_set = PlummPlugin::PlummKernelSet(dim, b->periodic != 0, b->minima, b->widths);
+  b->sum_weights = initial_weight;
+  b->sum_weights_sq = initial_weight * initial_weight;
+  b->zed = 1.0;
+  b->deposition_count = 0;
+  b->revision = 0;
+  b->adaptive_mean.assign(dim, 0.0);
+  b->adaptive_m2.assign(dim, 0.0);
+  b->last_cvs.assign(dim, 0.0);
+  b->last_energy_kJ = prefactor * kT * std::log(epsilon);
+
+  const int stride = 2 * dim + 1;
+  b->kernel_capacity = 1024;
+  cudaError_t err = cudaSuccess;
+  err = cudaMalloc(&b->d_minima, (size_t)dim * sizeof(double));
+  if (err == cudaSuccess) err = cudaMalloc(&b->d_widths, (size_t)dim * sizeof(double));
+  if (err == cudaSuccess) err = cudaMalloc(&b->d_params, 5 * sizeof(double));
+  if (err == cudaSuccess) err = cudaMalloc(&b->d_kernel_count, sizeof(int));
+  if (err == cudaSuccess) err = cudaMalloc(&b->d_kernels, (size_t)b->kernel_capacity * stride * sizeof(double));
+  if (err == cudaSuccess) err = cudaMalloc(&b->d_last_energy_kJ, sizeof(double));
+  if (err == cudaSuccess && b->sigma_mode == 1) {
+    err = cudaMalloc(&b->d_track_last_step, sizeof(long long));
+    if (err == cudaSuccess) err = cudaMalloc(&b->d_track_count, sizeof(long long));
+    if (err == cudaSuccess) err = cudaMalloc(&b->d_track_started, sizeof(int));
+    if (err == cudaSuccess) err = cudaMalloc(&b->d_track_mean, (size_t)dim * sizeof(double));
+    if (err == cudaSuccess) err = cudaMalloc(&b->d_track_m2, (size_t)dim * sizeof(double));
+  }
+  if (err != cudaSuccess) {
+    gLastError = std::string("CUDA allocation failed: ") + cudaGetErrorString(err);
+    delete b;
+    return nullptr;
+  }
+
+  cudaMemcpy(b->d_minima, b->minima.data(), (size_t)dim * sizeof(double), cudaMemcpyHostToDevice);
+  cudaMemcpy(b->d_widths, b->widths.data(), (size_t)dim * sizeof(double), cudaMemcpyHostToDevice);
+  cudaMemcpy(b->d_last_energy_kJ, &b->last_energy_kJ, sizeof(double), cudaMemcpyHostToDevice);
+  if (b->sigma_mode == 1) {
+    long long neg1 = -1, zero_ll = 0;
+    int zero_i = 0;
+    cudaMemcpy(b->d_track_last_step, &neg1, sizeof(long long), cudaMemcpyHostToDevice);
+    cudaMemcpy(b->d_track_count, &zero_ll, sizeof(long long), cudaMemcpyHostToDevice);
+    cudaMemcpy(b->d_track_started, &zero_i, sizeof(int), cudaMemcpyHostToDevice);
+    cudaMemset(b->d_track_mean, 0, (size_t)dim * sizeof(double));
+    cudaMemset(b->d_track_m2, 0, (size_t)dim * sizeof(double));
+  }
+  b->sync_to_device(0);
+  cudaDeviceSynchronize();
+  return b;
+}
+
+plumm_acemd_opes_t* plumm_acemd_opes_create(
+    int dim, const int* cv_types, const int* cv_pbc, const int* cv_atoms,
+    const double* minima, const double* maxima, int periodic, int explore,
+    double kT, double bias_factor, double prefactor, double epsilon,
+    double cutoff2, double val_at_cutoff, double threshold2, int adaptive_sigma,
+    const double* sigma0, const double* sigma_min, double initial_weight,
+    int64_t pace, int64_t report_interval) {
+  auto* cvset = plumm_acemd_cvset_create();
+  for (int i = 0; i < dim; ++i) {
+    if (cv_types[i] == PLUMM_ACEMD_CV_DISTANCE)
+      plumm_acemd_cvset_add_distance(cvset, cv_atoms[4 * i], cv_atoms[4 * i + 1], cv_pbc[i]);
+    else if (cv_types[i] == PLUMM_ACEMD_CV_ANGLE)
+      plumm_acemd_cvset_add_angle(cvset, cv_atoms[4 * i], cv_atoms[4 * i + 1], cv_atoms[4 * i + 2], cv_pbc[i]);
+    else
+      plumm_acemd_cvset_add_torsion(cvset, cv_atoms[4 * i], cv_atoms[4 * i + 1], cv_atoms[4 * i + 2],
+                                    cv_atoms[4 * i + 3], cv_pbc[i]);
+  }
+  auto* res = plumm_acemd_opes_create_from_cvset(
+      cvset, minima, maxima, periodic, explore, kT, bias_factor, prefactor, epsilon,
+      cutoff2, val_at_cutoff, threshold2, adaptive_sigma, 0, 0, sigma0, sigma_min,
+      initial_weight, pace, report_interval, 0.0, 0, 0.0, nullptr, 0);
+  plumm_acemd_cvset_destroy(cvset);
+  return res;
+}
+
+void plumm_acemd_opes_destroy(plumm_acemd_opes_t* bias) { delete bias; }
+
+int plumm_acemd_opes_add_extra_bias(plumm_acemd_opes_t* bias, const double* device_energy_kJ_ptr) {
+  if (!bias || !device_energy_kJ_ptr) return -1;
+  if (bias->explore) {
+    gLastError = "extra_biases is supported only by OPES_METAD";
+    return -1;
+  }
+  bias->extra_energy_ptrs.push_back(device_energy_kJ_ptr);
+  return 0;
+}
+
+void* plumm_acemd_opes_compute_fn(void) { return reinterpret_cast<void*>(&opes_compute_callback); }
+void* plumm_acemd_opes_step_fn(void) { return reinterpret_cast<void*>(&opes_step_callback); }
+
+int64_t plumm_acemd_opes_step_period(const plumm_acemd_opes_t* bias) {
+  if (!bias) return 0;
+  if (bias->pace > 0 && bias->report_interval > 0) return gcd64(bias->pace, bias->report_interval);
+  if (bias->pace > 0) return bias->pace;
+  return bias->report_interval > 0 ? bias->report_interval : 0;
+}
+
+const double* plumm_acemd_opes_energy_ptr(const plumm_acemd_opes_t* bias) {
+  return bias ? bias->d_last_energy_kJ : nullptr;
+}
+
+int plumm_acemd_opes_set_state(
+    plumm_acemd_opes_t* bias, const double* rows, int count,
+    double sum_weights, double sum_weights_sq, double zed,
+    int64_t deposition_count, int64_t revision) {
+  if (!bias || count < 0 || (count > 0 && !rows)) {
+    gLastError = "set_state: bad arguments";
+    return -1;
+  }
+  const int stride = 2 * bias->dim + 1;
+  bias->kernel_set.clear();
+  if (count > 0) bias->kernel_set.rows.assign(rows, rows + (size_t)count * stride);
+  bias->sum_weights = sum_weights;
+  bias->sum_weights_sq = sum_weights_sq;
+  bias->zed = zed;
+  bias->deposition_count = deposition_count;
+  bias->revision = revision;
+  bias->sync_to_device(0);
+  cudaDeviceSynchronize();
+  return 0;
+}
+
+int plumm_acemd_opes_deposit_host(plumm_acemd_opes_t* bias, const double* values, double energy_kJ, double time_ps) {
+  if (!bias || !values) { gLastError = "deposit_host: bad arguments"; return -1; }
+  bool reallocated = false;
+  if (!bias->deposit(values, energy_kJ, 0.0, time_ps, 0, reallocated)) return -1;
+  cudaDeviceSynchronize();
+  return 0;
+}
+
+int plumm_acemd_opes_get_state(
+    const plumm_acemd_opes_t* bias, double* cvs_out, double* energy_kJ_out,
+    double* rct_kJ_out, double* zed_out, double* neff_out,
+    double* sum_weights_out, double* sum_weights_sq_out,
+    int* nker_out, int64_t* deposition_count_out) {
+  if (!bias) return -1;
+  if (cvs_out)
+    for (int i = 0; i < bias->dim; ++i) cvs_out[i] = bias->normalize_cv(i, bias->last_cvs[i]);
+  if (energy_kJ_out) *energy_kJ_out = bias->last_energy_kJ;
+  if (rct_kJ_out) *rct_kJ_out = bias->rct();
+  if (zed_out) *zed_out = bias->zed;
+  if (neff_out) *neff_out = bias->neff();
+  if (sum_weights_out) *sum_weights_out = bias->sum_weights;
+  if (sum_weights_sq_out) *sum_weights_sq_out = bias->sum_weights_sq;
+  if (nker_out) *nker_out = bias->kernel_set.size();
+  if (deposition_count_out) *deposition_count_out = bias->deposition_count;
+  return 0;
+}
+
+int plumm_acemd_opes_get_adaptive_state(
+    const plumm_acemd_opes_t* bias, int64_t* count_out, int* initialized_out,
+    double* mean_out, double* m2_out, double* sigma0_out) {
+  if (!bias) return -1;
+  if (count_out) *count_out = bias->adaptive_count;
+  if (initialized_out) *initialized_out = bias->adaptive_initialized ? 1 : 0;
+  if (mean_out) std::memcpy(mean_out, bias->adaptive_mean.data(), (size_t)bias->dim * sizeof(double));
+  if (m2_out) std::memcpy(m2_out, bias->adaptive_m2.data(), (size_t)bias->dim * sizeof(double));
+  if (sigma0_out) std::memcpy(sigma0_out, bias->sigma0.data(), (size_t)bias->dim * sizeof(double));
+  return 0;
+}
+
+int plumm_acemd_opes_get_kernels(const plumm_acemd_opes_t* bias, double* rows_out, int max_rows) {
+  if (!bias) return -1;
+  const int n = bias->kernel_set.size();
+  const int copy_n = std::min(n, max_rows);
+  if (rows_out && copy_n > 0)
+    std::memcpy(rows_out, bias->kernel_set.rows.data(), (size_t)copy_n * (2 * bias->dim + 1) * sizeof(double));
+  return n;
+}
+
+int plumm_acemd_opes_colvar_stride(const plumm_acemd_opes_t* bias) {
+  return bias ? bias->colvar_stride() : 0;
+}
+
+int plumm_acemd_opes_colvar_count(const plumm_acemd_opes_t* bias) {
+  if (!bias) return 0;
+  const int s = bias->colvar_stride();
+  return s > 0 ? (int)(bias->colvar_log.size() / (size_t)s) : 0;
+}
+
+int plumm_acemd_opes_get_colvar(const plumm_acemd_opes_t* bias, double* out, int max_rows) {
+  if (!bias) return -1;
+  const int stride = bias->colvar_stride();
+  const int n = (int)(bias->colvar_log.size() / (size_t)stride);
+  const int copy_n = std::min(n, max_rows);
+  if (out && copy_n > 0) std::memcpy(out, bias->colvar_log.data(), (size_t)copy_n * stride * sizeof(double));
+  return n;
+}
+
+int plumm_acemd_opes_kernel_log_count(const plumm_acemd_opes_t* bias) {
+  if (!bias) return 0;
+  return (int)(bias->kernel_log.size() / (size_t)(2 * bias->dim + 3));
+}
+
+int plumm_acemd_opes_get_kernel_log(const plumm_acemd_opes_t* bias, double* out, int max_rows) {
+  if (!bias) return -1;
+  const int stride = 2 * bias->dim + 3;
+  const int n = (int)(bias->kernel_log.size() / (size_t)stride);
+  const int copy_n = std::min(n, max_rows);
+  if (out && copy_n > 0) std::memcpy(out, bias->kernel_log.data(), (size_t)copy_n * stride * sizeof(double));
+  return n;
+}
+
+void plumm_acemd_opes_clear_logs(plumm_acemd_opes_t* bias) {
+  if (!bias) return;
+  bias->colvar_log.clear();
+  bias->kernel_log.clear();
+}
+
+/* ---- Metadynamics ---- */
+
+plumm_acemd_metad_t* plumm_acemd_metad_create(
+    const plumm_acemd_cvset_t* cvset,
+    const double* minima, const double* maxima, const double* sigmas,
+    int periodic, double kT, double height, double bias_factor,
+    int64_t pace, int64_t report_interval) {
+  if (!cvset) { gLastError = "null cvset"; return nullptr; }
+  const int dim = cvset->spec.num_cvs;
+  if (dim < 1 || dim > 3) { gLastError = "Metadynamics requires 1 to 3 CVs"; return nullptr; }
+
+  auto* b = new plumm_acemd_metad();
+  b->dim = dim;
+  b->periodic = periodic ? 1 : 0;
+  b->kT = kT;
+  b->height = height;
+  b->bias_factor = bias_factor;
+  b->pace = pace;
+  b->report_interval = report_interval;
+  b->minima.assign(minima, minima + dim);
+  b->maxima.assign(maxima, maxima + dim);
+  b->sigmas.assign(sigmas, sigmas + dim);
+  b->widths.resize(dim);
+  b->inv_sigma2.resize(dim);
+  for (int i = 0; i < dim; ++i) {
+    b->widths[i] = maxima[i] - minima[i];
+    b->inv_sigma2[i] = 1.0 / (sigmas[i] * sigmas[i]);
+  }
+  b->last_cvs.assign(dim, 0.0);
+  b->last_energy_kJ = 0.0;
+
+  if (!b->cvset.init(cvset->spec, gLastError)) { delete b; return nullptr; }
+
+  const int stride = dim + 1;
+  b->hill_capacity = 4096;
+  cudaError_t err = cudaSuccess;
+  err = cudaMalloc(&b->d_widths, (size_t)dim * sizeof(double));
+  if (err == cudaSuccess) err = cudaMalloc(&b->d_inv_sigma2, (size_t)dim * sizeof(double));
+  if (err == cudaSuccess) err = cudaMalloc(&b->d_hills, (size_t)b->hill_capacity * stride * sizeof(double));
+  if (err == cudaSuccess) err = cudaMalloc(&b->d_hill_count, sizeof(int));
+  if (err == cudaSuccess) err = cudaMalloc(&b->d_last_energy_kJ, sizeof(double));
+  if (err != cudaSuccess) {
+    gLastError = std::string("CUDA allocation failed in metad_create: ") + cudaGetErrorString(err);
+    delete b;
+    return nullptr;
+  }
+
+  cudaMemcpy(b->d_widths, b->widths.data(), (size_t)dim * sizeof(double), cudaMemcpyHostToDevice);
+  cudaMemcpy(b->d_inv_sigma2, b->inv_sigma2.data(), (size_t)dim * sizeof(double), cudaMemcpyHostToDevice);
+  cudaMemset(b->d_hill_count, 0, sizeof(int));
+  cudaMemset(b->d_last_energy_kJ, 0, sizeof(double));
+  cudaDeviceSynchronize();
+  return b;
+}
+
+void plumm_acemd_metad_destroy(plumm_acemd_metad_t* bias) { delete bias; }
+void* plumm_acemd_metad_compute_fn(void) { return reinterpret_cast<void*>(&metad_compute_callback); }
+void* plumm_acemd_metad_step_fn(void) { return reinterpret_cast<void*>(&metad_step_callback); }
+
+int64_t plumm_acemd_metad_step_period(const plumm_acemd_metad_t* bias) {
+  if (!bias) return 0;
+  if (bias->pace > 0 && bias->report_interval > 0) return gcd64(bias->pace, bias->report_interval);
+  if (bias->pace > 0) return bias->pace;
+  return bias->report_interval > 0 ? bias->report_interval : 0;
+}
+
+const double* plumm_acemd_metad_energy_ptr(const plumm_acemd_metad_t* bias) {
+  return bias ? bias->d_last_energy_kJ : nullptr;
+}
+
+int plumm_acemd_metad_deposit_host(plumm_acemd_metad_t* bias, const double* center,
+                                   double applied_height, double time_ps) {
+  if (!bias || !center) { gLastError = "metad_deposit_host: bad arguments"; return -1; }
+  bool reallocated = false;
+  if (!bias->append_hill(center, applied_height, time_ps, 0, reallocated)) return -1;
+  cudaDeviceSynchronize();
+  return 0;
+}
+
+int plumm_acemd_metad_get_state(const plumm_acemd_metad_t* bias, double* cvs_out,
+                                double* energy_kJ_out, int* hill_count_out) {
+  if (!bias) return -1;
+  if (cvs_out)
+    for (int i = 0; i < bias->dim; ++i) cvs_out[i] = bias->normalize_cv(i, bias->last_cvs[i]);
+  if (energy_kJ_out) *energy_kJ_out = bias->last_energy_kJ;
+  if (hill_count_out) *hill_count_out = bias->hill_count;
+  return 0;
+}
+
+int plumm_acemd_metad_get_hills(const plumm_acemd_metad_t* bias, double* rows_out, int max_rows) {
+  if (!bias) return -1;
+  const int n = bias->hill_count;
+  const int copy_n = std::min(n, max_rows);
+  if (rows_out && copy_n > 0)
+    std::memcpy(rows_out, bias->hills.data(), (size_t)copy_n * (bias->dim + 1) * sizeof(double));
+  return n;
+}
+
+int plumm_acemd_metad_colvar_count(const plumm_acemd_metad_t* bias) {
+  if (!bias) return 0;
+  return (int)(bias->colvar_log.size() / (size_t)(bias->dim + 2));
+}
+
+int plumm_acemd_metad_get_colvar(const plumm_acemd_metad_t* bias, double* out, int max_rows) {
+  if (!bias) return -1;
+  const int stride = bias->dim + 2;
+  const int n = (int)(bias->colvar_log.size() / (size_t)stride);
+  const int copy_n = std::min(n, max_rows);
+  if (out && copy_n > 0) std::memcpy(out, bias->colvar_log.data(), (size_t)copy_n * stride * sizeof(double));
+  return n;
+}
+
+int plumm_acemd_metad_hills_log_count(const plumm_acemd_metad_t* bias) {
+  if (!bias) return 0;
+  return (int)(bias->hills_log.size() / (size_t)(2 * bias->dim + 3));
+}
+
+int plumm_acemd_metad_get_hills_log(const plumm_acemd_metad_t* bias, double* out, int max_rows) {
+  if (!bias) return -1;
+  const int stride = 2 * bias->dim + 3;
+  const int n = (int)(bias->hills_log.size() / (size_t)stride);
+  const int copy_n = std::min(n, max_rows);
+  if (out && copy_n > 0) std::memcpy(out, bias->hills_log.data(), (size_t)copy_n * stride * sizeof(double));
+  return n;
+}
+
+void plumm_acemd_metad_clear_logs(plumm_acemd_metad_t* bias) {
+  if (!bias) return;
+  bias->colvar_log.clear();
+  bias->hills_log.clear();
+}
+
+/* ---- Restraints & Walls ---- */
+
+plumm_acemd_restraint_t* plumm_acemd_restraint_create(
+    const plumm_acemd_cvset_t* cvset,
+    const double* minima, const double* maxima, const int* periodic_per_cv,
+    int64_t report_interval) {
+  if (!cvset || cvset->spec.num_cvs <= 0) {
+    gLastError = "restraint requires a non-empty cvset";
+    return nullptr;
+  }
+  auto* r = new plumm_acemd_restraint();
+  r->dim = cvset->spec.num_cvs;
+  r->minima.assign(minima, minima + r->dim);
+  r->maxima.assign(maxima, maxima + r->dim);
+  r->widths.resize(r->dim);
+  for (int i = 0; i < r->dim; ++i) r->widths[i] = maxima[i] - minima[i];
+  r->periodic_per_cv.assign(periodic_per_cv, periodic_per_cv + r->dim);
+  r->report_interval = report_interval;
+  r->last_cvs.assign(r->dim, 0.0);
+
+  if (!r->cvset.init(cvset->spec, gLastError)) { delete r; return nullptr; }
+  return r;
+}
+
+int plumm_acemd_restraint_add_harmonic(plumm_acemd_restraint_t* r, int cv_idx, double center, double k) {
+  if (!r || r->finalized || cv_idx < 0 || cv_idx >= r->dim || k < 0.0) return -1;
+  RestraintTermGPU t{};
+  t.cv_idx = cv_idx; t.kind = 0; t.p0 = center; t.p1 = k;
+  r->terms.push_back(t);
+  return 0;
+}
+
+int plumm_acemd_restraint_add_wall(plumm_acemd_restraint_t* r, int cv_idx, int is_upper,
+                                   double at, double kappa, double exp_val, double eps, double offset) {
+  if (!r || r->finalized || cv_idx < 0 || cv_idx >= r->dim || kappa < 0.0 || eps <= 0.0 || exp_val < 1.0)
+    return -1;
+  RestraintTermGPU t{};
+  t.cv_idx = cv_idx; t.kind = is_upper ? 1 : 2;
+  t.p0 = at; t.p1 = kappa; t.p2 = exp_val; t.p3 = eps; t.p4 = offset;
+  r->terms.push_back(t);
+  return 0;
+}
+
+int plumm_acemd_restraint_add_moving(plumm_acemd_restraint_t* r, int cv_idx, int verse,
+                                     int n_steps, const int64_t* steps,
+                                     const double* at, const double* kappa) {
+  if (!r || r->finalized || cv_idx < 0 || cv_idx >= r->dim || n_steps <= 0 || !steps || !at || !kappa)
+    return -1;
+  MovingSchedule ms;
+  ms.cv_idx = cv_idx;
+  ms.verse = verse;
+  ms.steps.assign(steps, steps + n_steps);
+  ms.at.assign(at, at + n_steps);
+  ms.kappa.assign(kappa, kappa + n_steps);
+  const int slot = (int)r->moving.size();
+  r->moving.push_back(std::move(ms));
+
+  RestraintTermGPU t{};
+  t.cv_idx = cv_idx; t.kind = 3; t.verse = verse; t.moving_slot = slot;
+  r->terms.push_back(t);
+  return 0;
+}
+
+int plumm_acemd_restraint_finalize(plumm_acemd_restraint_t* r) {
+  if (!r || r->finalized || r->terms.empty()) {
+    gLastError = "restraint_finalize: bad state or no terms";
+    return -1;
+  }
+  cudaError_t err = cudaSuccess;
+  err = cudaMalloc(&r->d_widths, (size_t)r->dim * sizeof(double));
+  if (err == cudaSuccess) err = cudaMalloc(&r->d_periodic, (size_t)r->dim * sizeof(int));
+  if (err == cudaSuccess) err = cudaMalloc(&r->d_terms, r->terms.size() * sizeof(RestraintTermGPU));
+  if (err == cudaSuccess) err = cudaMalloc(&r->d_last_energy_kJ, sizeof(double));
+  if (err == cudaSuccess && !r->moving.empty()) {
+    const size_t nm = r->moving.size();
+    err = cudaMalloc(&r->d_moving_at, nm * sizeof(double));
+    if (err == cudaSuccess) err = cudaMalloc(&r->d_moving_kappa, nm * sizeof(double));
+    r->cur_at.resize(nm);
+    r->cur_kappa.resize(nm);
+    r->cur_f.assign(nm, 0.0);
+    r->cur_dpotdk.assign(nm, 0.0);
+    r->work.assign(nm, 0.0);
+    for (size_t m = 0; m < nm; ++m) r->eval_schedule((int)m, 0, r->cur_at[m], r->cur_kappa[m]);
+  }
+  if (err != cudaSuccess) {
+    gLastError = std::string("CUDA allocation failed in restraint_finalize: ") + cudaGetErrorString(err);
+    return -1;
+  }
+  cudaMemcpy(r->d_widths, r->widths.data(), (size_t)r->dim * sizeof(double), cudaMemcpyHostToDevice);
+  cudaMemcpy(r->d_periodic, r->periodic_per_cv.data(), (size_t)r->dim * sizeof(int), cudaMemcpyHostToDevice);
+  cudaMemcpy(r->d_terms, r->terms.data(), r->terms.size() * sizeof(RestraintTermGPU), cudaMemcpyHostToDevice);
+  cudaMemset(r->d_last_energy_kJ, 0, sizeof(double));
+  if (!r->moving.empty()) {
+    cudaMemcpy(r->d_moving_at, r->cur_at.data(), r->moving.size() * sizeof(double), cudaMemcpyHostToDevice);
+    cudaMemcpy(r->d_moving_kappa, r->cur_kappa.data(), r->moving.size() * sizeof(double), cudaMemcpyHostToDevice);
+  }
+  cudaDeviceSynchronize();
+  r->finalized = true;
+  return 0;
+}
+
+void plumm_acemd_restraint_destroy(plumm_acemd_restraint_t* r) { delete r; }
+
+void* plumm_acemd_restraint_compute_fn(void) { return reinterpret_cast<void*>(&restraint_compute_callback); }
+void* plumm_acemd_restraint_step_fn(void) { return reinterpret_cast<void*>(&restraint_step_callback); }
+
+int64_t plumm_acemd_restraint_step_period(const plumm_acemd_restraint_t* r) {
+  if (!r) return 0;
+  if (!r->moving.empty()) return 1;
+  return r->report_interval > 0 ? r->report_interval : 0;
+}
+
+const double* plumm_acemd_restraint_energy_ptr(const plumm_acemd_restraint_t* r) {
+  return r ? r->d_last_energy_kJ : nullptr;
+}
+
+int plumm_acemd_restraint_get_state(
+    const plumm_acemd_restraint_t* r, double* cvs_out, double* energy_kJ_out,
+    double* force2_out, double* work_per_term_out, double* total_work_out) {
+  if (!r) return -1;
+  /* Download latest device CV/energy in case step_period == 0 (static wall with no step_fn). */
+  std::vector<double> cvs(r->dim, 0.0);
+  double energy = r->last_energy_kJ;
+  if (r->finalized && r->cvset.d_raw_values && r->d_last_energy_kJ) {
+    cudaMemcpy(cvs.data(), r->cvset.d_raw_values, (size_t)r->dim * sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&energy, r->d_last_energy_kJ, sizeof(double), cudaMemcpyDeviceToHost);
+  } else {
+    cvs = r->last_cvs;
+  }
+  if (cvs_out)
+    for (int i = 0; i < r->dim; ++i) cvs_out[i] = r->normalize_cv(i, cvs[i]);
+  if (energy_kJ_out) *energy_kJ_out = energy;
+  if (force2_out) *force2_out = r->last_force2;
+  double tw = 0.0;
+  for (size_t m = 0; m < r->work.size(); ++m) {
+    if (work_per_term_out) work_per_term_out[m] = r->work[m];
+    tw += r->work[m];
+  }
+  if (total_work_out) *total_work_out = tw;
+  return 0;
+}
+
+int plumm_acemd_restraint_colvar_stride(const plumm_acemd_restraint_t* r) {
+  return r ? r->colvar_stride() : 0;
+}
+
+int plumm_acemd_restraint_colvar_count(const plumm_acemd_restraint_t* r) {
+  if (!r) return 0;
+  const int s = r->colvar_stride();
+  return s > 0 ? (int)(r->colvar_log.size() / (size_t)s) : 0;
+}
+
+int plumm_acemd_restraint_get_colvar(const plumm_acemd_restraint_t* r, double* out, int max_rows) {
+  if (!r) return -1;
+  const int stride = r->colvar_stride();
+  const int n = (int)(r->colvar_log.size() / (size_t)stride);
+  const int copy_n = std::min(n, max_rows);
+  if (out && copy_n > 0) std::memcpy(out, r->colvar_log.data(), (size_t)copy_n * stride * sizeof(double));
+  return n;
+}
+
+void plumm_acemd_restraint_clear_logs(plumm_acemd_restraint_t* r) {
+  if (!r) return;
+  r->colvar_log.clear();
+}
+
+}  // extern "C"

@@ -204,6 +204,23 @@ With `grid=True`, DHFR metadynamics throughput stays flat across hill counts: 6,
 2,000 hills, and 6,465 ns/day at 10,000 hills (53.5 µs/step). Direct OPES evaluation on DHFR runs at 7,216 ns/day at 100
 kernels, 6,369 ns/day at 500 kernels, 4,242 ns/day at 2,000 kernels, and 2,628 ns/day at 5,000 kernels.
 
+### Abl SH3–p41 `OneOPES_MultiCV` (33,732 atoms, NPT, 1× RTX 4090)
+
+Measured on the 33,732-atom Abl SH3–p41 system (amber03, TIP3P, 1.0 nm cutoff, PME, Monte Carlo barostat at 1 bar / 300 K,
+8 replicas with `FIT_TO_TEMPLATE` funnel walls, 10,900-water `NV9` coordination, `rg`, 53-pair `cmap`, Cα-RMSD wall,
+4 `AcemdOPESExplore` biases, and `AcemdOPESExpanded` `ECV_MULTITHERMAL` up to 370 K; HREX every 2 ps) at 250-ns compressed
+kernel load (606 + 106 + 22 + 66 kernels, 25 multithermal temperatures):
+
+| Configuration | Timestep | Per-replica (ns/day) | Aggregate (ns/day) |
+| --- | --- | ---: | ---: |
+| Single replica, unbiased (NPT) | 2 fs | 2,272 | 2,272 |
+| Single replica, replica 0 (`walls` + 2D OPES) | 2 fs | 1,087 | 1,087 |
+| Single replica, replica 7 (all CVs + `OPES_EXPANDED`) | 2 fs | 730 | 730 |
+| 8-replica `AcemdReplicaExchange` (in-process, sequential) | 2 fs | 98.5 | 788 |
+| 8-replica `AcemdMPIReplicaExchange` + CUDA MPS (0 kernels) | 2 fs | 255.3 | 2,042 |
+| 8-replica `AcemdMPIReplicaExchange` + CUDA MPS (250-ns load) | 2 fs | 252.8 | 2,022 |
+| 8-replica `AcemdMPIReplicaExchange` + CUDA MPS (250-ns load, HMR 4 amu) | 4 fs | 479.6 | 3,837 |
+
 ### Parity, NVE conservation and free-energy convergence
 
 - **Periodic step-0 parity (DHFR, 23,558 atoms, mixed precision, `deterministic=True`):** across all eight supported CV

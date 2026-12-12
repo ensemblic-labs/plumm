@@ -11,7 +11,7 @@ internal units (Å, kcal/mol, AKMA) are performed inside the CUDA kernels.
 
 ## Build
 
-Build `acemd-engine` (`libacemd5.so`) with the bias-hook C API (`acemd5_bias_api_version() == 1`) and put its `python/`
+Build `acemd-engine` (`libacemd5.so`) with the bias-hook C API (`acemd5_bias_api_version() == 2`) and put its `python/`
 directory on `PYTHONPATH`. Then compile `native/acemd/` against the CUDA toolkit and install `libplumm_acemd.so` into
 `src/plumm/_acemd/`:
 
@@ -43,7 +43,10 @@ evaluated on the device in FP64:
 - `plumm.RMSD` (PLUMED optimal or simple alignment, squared or unsquared, separate alignment and displacement weights,
   with or without `pbc`, sharing `native/include/PlummPlumedRMSDLogic.inc`);
 - `plumm.Coordination` and `plumm.ContactMap` with `plumm.Center` and `plumm.RationalSwitch` (sharing
-  `native/include/PlummSwitchingLogic.inc`).
+  `native/include/PlummSwitchingLogic.inc`);
+- `plumm.FrameDistance` and `plumm.FrameCoordination` in a `plumm.FittedFrame` (`FIT_TO_TEMPLATE TYPE=OPTIMAL`), with
+  template deduplication within each CV set, an FP64 dual-number bytecode evaluator for arbitrary Lepton expressions in
+  `(x, y, z)`, and sparse active-atom force scatter for solvent coordination.
 
 Switching-sum CVs with up to 256 participating atoms and 64 centers run in a single fused CUDA kernel with shared-memory
 coordinate caching and force accumulation; larger switching CVs use a multi-block kernel path. Group CVs (`plumm.RMSD`,
@@ -64,16 +67,25 @@ Biases and sampling schemes in `plumm.acemd`:
 - **`AcemdHarmonicRestraint`**, **`AcemdUpperWall`**, **`AcemdLowerWall`**, **`acemd_combine_walls`**, and
   **`AcemdMovingRestraint`**: GPU restraints and walls (zero host callbacks during MD when static; exact PLUMED
   trapezoidal work for `AcemdMovingRestraint`).
+- **`AcemdOPESExpanded`**: GPU-resident `OPES_EXPANDED` with `plumm.MultiThermal` (`ECV_MULTITHERMAL`), reading ACEMD's
+  device physical potential energy buffer and fusing the `(1 + dV/dU)` physical force multiplier into ACEMD's force
+  summation while leaving other PLUMM CV biases unscaled. Updates `DeltaF` and `rct` in place without invalidating CUDA
+  graphs and writes PLUMED-format `COLVAR` and `DELTAFS` tables.
 - **`AcemdBiasStack`** and **`run_acemd`**: combine multiple hooks on one ACEMD run, automatically ordering any
-  `extra_biases` before the OPES hook that reads their device energy pointers.
+  `extra_biases` before the OPES hook that reads their device energy pointers and auto-enabling the Monte Carlo barostat
+  when present on the OpenMM `System`.
+- **`read_plumed_acemd`**: translates PLUMED input files (`FIT_TO_TEMPLATE`, funnel `MATHEVAL` walls, `COORDINATION`,
+  `CONTACTMAP` + `COMBINE`, `RMSD`, `GYRATION`, `ECV_MULTITHERMAL`, `OPES_EXPANDED`, `OPES_METAD_EXPLORE`) directly into
+  ACEMD GPU bias hooks.
 - **`AcemdSimulation`**: persistent initialized ACEMD engine handle supporting chunked `step(n)`, coordinate/velocity/box
   updates (`set_state`), `potential_energy_kJ()`, and `recompute_forces()`.
 - **`AcemdMultipleWalkers`**: multiple ACEMD simulations sharing one `AcemdOPES`, `AcemdOPESExplore`, or
   `AcemdMetadynamics` bias (PLUMED `WALKERS_MPI` semantics). Walkers on distinct GPUs integrate concurrently; walkers
   sharing a GPU take turns in rank order. Walker 0 writes `KERNELS`/`HILLS`; every walker writes its own `COLVAR`.
-- **`AcemdReplicaExchange`**: Hamiltonian replica exchange across `AcemdSimulation` instances with optional per-replica
-  PLUMM biases, supporting `bias_order="consistent"` and `bias_order="plumed"`, counter-based RNG, and `EXCHANGES` /
-  `REPLICA_INDEX` outputs.
+- **`AcemdReplicaExchange`** and **`AcemdMPIReplicaExchange`**: Hamiltonian replica exchange across `AcemdSimulation`
+  instances (in-process or one replica per MPI rank via pairwise `sendrecv`, supporting CUDA MPS on a single GPU or
+  multi-GPU execution) with optional per-replica PLUMM biases or `AcemdBiasStack`, `bias_order="consistent"` and
+  `bias_order="plumed"`, counter-based RNG, and `EXCHANGES` / `REPLICA_INDEX` outputs.
 
 ## Usage
 
@@ -212,8 +224,7 @@ kernels, 6,369 ns/day at 500 kernels, 4,242 ns/day at 2,000 kernels, and 2,628 n
 
 ## Scope and limits
 
-- `OPESExpanded` (`MultiThermal`) and `FittedFrame` CVs are implemented on the OpenMM backend only.
 - `AcemdMetadynamics(grid=True)` shares OpenMM's requirement that all CVs be periodic or all nonperiodic, and raises if a
   CV leaves a nonperiodic grid domain at observation or deposition.
-- `AcemdMultipleWalkers` and `AcemdReplicaExchange` run in one Python process (concurrently across distinct GPUs or
-  taking turns on a shared GPU); MPI orchestration across processes is implemented for OpenMM (`plumm.mpi`).
+- `AcemdMultipleWalkers` runs in one Python process (concurrently across distinct GPUs or taking turns on a shared GPU).
+- Sampler-level checkpoint bundles (`plumm.production`) are implemented for the OpenMM backend (`plumm.mpi`).

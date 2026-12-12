@@ -1,6 +1,7 @@
 """Parity and end-to-end tests for the GPU-resident ACEMD 5 PLUMM backend."""
 
 import math
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -951,3 +952,444 @@ def test_replica_exchange_hrex_with_restraints_and_opes(bias_order, tmp_path):
     assert ri_fields == ["time", "step", "r0", "r1", "r2"]
     assert len(ex_data) == 6
     assert len(ri_data) == 6
+
+
+_SOLVATED_CACHE = None
+
+
+def _solvated_alanine_periodic():
+    """Cached small periodic solvated alanine dipeptide (~1,800 atoms) for FrameCV/NPT tests."""
+    global _SOLVATED_CACHE
+    if _SOLVATED_CACHE is None:
+        top, _, pos, _ = alanine()
+        ff = app.ForceField("amber14/protein.ff14SB.xml", "amber14/tip3p.xml")
+        modeller = app.Modeller(top, pos)
+        modeller.addSolvent(ff, model="tip3p", boxSize=mm.Vec3(2.6, 2.6, 2.6) * unit.nanometer)
+        system = ff.createSystem(
+            modeller.topology, nonbondedMethod=app.PME, nonbondedCutoff=0.9 * unit.nanometer,
+            constraints=app.HBonds, rigidWater=True,
+        )
+        _SOLVATED_CACHE = (
+            mm.XmlSerializer.serialize(system),
+            np.asarray(modeller.positions.value_in_unit(unit.nanometer), dtype=np.float64) * unit.nanometer,
+        )
+    sys_xml, pos = _SOLVATED_CACHE
+    return mm.XmlSerializer.deserialize(sys_xml), pos
+
+
+@pytest.mark.parametrize("expr,use_center", [
+    ("z", False),
+    ("sqrt(x*x+y*y)", True),
+    ("(sqrt(x*x+y*y)-(0.9)+0.5*z)*step(-z+1.2)+(sqrt(x*x+y*y)-0.3)*step(z-1.2)", True),
+])
+def test_frame_distance_step0_force_and_energy_parity(expr, use_center):
+    """FrameDistance (z, radius, SH3 funnel expression) matches OpenMM Reference to machine/FP32 precision."""
+    from plumm import Center, FittedFrame, FrameDistance, HarmonicRestraint, Variable
+    from plumm.acemd import AcemdHarmonicRestraint, run_acemd
+
+    system, pos = _solvated_alanine_periodic()
+    pos_nm = pos.value_in_unit(unit.nanometer)
+    tmpl_atoms = [4, 6, 8, 10, 14, 16, 18]
+    # Rotate and shift reference slightly so Kearsley rotation is nontrivial
+    rng = np.random.default_rng(7)
+    ref = pos_nm[tmpl_atoms] + rng.normal(0.0, 0.03, size=(len(tmpl_atoms), 3))
+    weights = np.array([1.0, 2.0, 1.5, 1.0, 0.5, 1.0, 1.2])
+    frame = FittedFrame(ref, tmpl_atoms, weights, pbc=True)
+    origin = pos_nm[tmpl_atoms].mean(axis=0) - np.array([0.05, 0.03, 0.15])
+    point = Center([1, 5, 9, 15]) if use_center else 15
+    cv = FrameDistance(frame, origin, point, expr, pbc=True, name="fdist")
+    var = Variable(cv, None, -10.0, 10.0, 21)
+
+    # OpenMM Reference unbiased vs restrained
+    sys_u = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))
+    sys_b = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))
+    HarmonicRestraint(sys_b, var, center=-0.25, k=250.0, backend="host")
+
+    def ref_eval(s):
+        ctx = mm.Context(s, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
+        ctx.setPositions(pos)
+        st = ctx.getState(getEnergy=True, getForces=True)
+        return (
+            st.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole),
+            st.getForces(asNumpy=True).value_in_unit(unit.kilojoule_per_mole / unit.nanometer),
+        )
+
+    e_u_ref, f_u_ref = ref_eval(sys_u)
+    e_b_ref, f_b_ref = ref_eval(sys_b)
+    e_bias_ref = e_b_ref - e_u_ref
+    f_bias_ref = f_b_ref - f_u_ref
+
+    # Reference CV value
+    cv_val_ref, _ = cv._FrameCVKernel__evaluate if hasattr(cv, "_FrameCVKernel__evaluate") else (None, None)
+    del cv_val_ref
+    ctx_cv = mm.Context(sys_u, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
+    ctx_cv.setPositions(pos)
+    cv_ref = float(cv.getEffectiveEnergy(ctx_cv) if hasattr(cv, "getEffectiveEnergy") else
+                   cv._kernel_eval if hasattr(cv, "_kernel_eval") else 0.0)
+    del cv_ref
+    from plumm.frame import _FrameCVKernel
+    box_nm = np.array([v.value_in_unit(unit.nanometer) for v in system.getDefaultPeriodicBoxVectors()])
+    cv_ref, _ = _FrameCVKernel(cv._spec).evaluate(pos_nm[cv._particles], box_nm)
+
+    # ACEMD unbiased vs restrained
+    res_u = run_acemd(system, pos, biases=[], steps=0, stepzero=True, deterministic=True, thermostat=False)
+    with AcemdHarmonicRestraint(var, center=-0.25, k=250.0, system=system) as r:
+        res_b = run_acemd(system, pos, biases=[r], steps=0, stepzero=True, deterministic=True, thermostat=False)
+        st = res_b["states"][0]
+
+    f_bias_ac = (res_b["forces"] - res_u["forces"]) * (4.184 * 10.0)
+    assert abs(st["cvs"][0] - cv_ref) < 1e-12
+    assert abs(st["energy_kJ"] - e_bias_ref) < 1e-10
+    assert np.max(np.abs(f_bias_ac - f_bias_ref)) < 1e-3
+
+
+def test_frame_coordination_step0_force_and_energy_parity():
+    """FrameCoordination on solvent oxygens with RationalSwitch + D_MAX matches OpenMM Reference."""
+    from plumm import FittedFrame, FrameCoordination, HarmonicRestraint, RationalSwitch, Variable
+    from plumm.acemd import AcemdHarmonicRestraint, run_acemd
+    from plumm.frame import _FrameCVKernel
+
+    system, pos = _solvated_alanine_periodic()
+    pos_nm = pos.value_in_unit(unit.nanometer)
+    tmpl_atoms = [4, 6, 8, 10, 14, 16, 18]
+    rng = np.random.default_rng(13)
+    ref = pos_nm[tmpl_atoms] + rng.normal(0.0, 0.025, size=(len(tmpl_atoms), 3))
+    frame = FittedFrame(ref, tmpl_atoms, pbc=True)
+    origin = pos_nm[tmpl_atoms].mean(axis=0)
+    # All water oxygens (solute has 22 atoms; TIP3P waters follow every 3 atoms)
+    water_o = list(range(22, system.getNumParticles(), 3))
+    assert len(water_o) > 100
+    sw = RationalSwitch(0.25, 0.0, 2, 6, d_max=0.6)
+    cv = FrameCoordination(frame, origin, water_o, switch=sw, pbc=True, name="nv9")
+    var = Variable(cv, None, 0.0, float(len(water_o)), 21)
+
+    box_nm = np.array([v.value_in_unit(unit.nanometer) for v in system.getDefaultPeriodicBoxVectors()])
+    cv_ref, _ = _FrameCVKernel(cv._spec).evaluate(pos_nm[cv._particles], box_nm)
+    assert cv_ref > 0.1  # ensure active waters inside D_MAX
+
+    sys_u = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))
+    sys_b = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))
+    HarmonicRestraint(sys_b, var, center=cv_ref + 0.5, k=50.0, backend="host")
+
+    def ref_eval(s):
+        ctx = mm.Context(s, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
+        ctx.setPositions(pos)
+        st = ctx.getState(getEnergy=True, getForces=True)
+        return (
+            st.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole),
+            st.getForces(asNumpy=True).value_in_unit(unit.kilojoule_per_mole / unit.nanometer),
+        )
+
+    e_u_ref, f_u_ref = ref_eval(sys_u)
+    e_b_ref, f_b_ref = ref_eval(sys_b)
+    e_bias_ref = e_b_ref - e_u_ref
+    f_bias_ref = f_b_ref - f_u_ref
+
+    res_u = run_acemd(system, pos, biases=[], steps=0, stepzero=True, deterministic=True, thermostat=False)
+    with AcemdHarmonicRestraint(var, center=cv_ref + 0.5, k=50.0, system=system) as r:
+        res_b = run_acemd(system, pos, biases=[r], steps=0, stepzero=True, deterministic=True, thermostat=False)
+        st = res_b["states"][0]
+
+    f_bias_ac = (res_b["forces"] - res_u["forces"]) * (4.184 * 10.0)
+    assert abs(st["cvs"][0] - cv_ref) < 1e-12
+    assert abs(st["energy_kJ"] - e_bias_ref) < 1e-10
+    assert np.max(np.abs(f_bias_ac - f_bias_ref)) < 1e-3
+
+
+def test_opes_expanded_force_scaling_and_unscaled_cobias():
+    """AcemdOPESExpanded scales physical forces by (1 + dV/dU) while leaving PLUMM CV biases unscaled."""
+    from plumm import MultiThermal
+    from plumm.acemd import AcemdHarmonicRestraint, AcemdOPESExpanded, AcemdSimulation
+
+    _, system, pos, variables = alanine()
+    # 1. Measure unbiased physical energy and forces
+    with AcemdSimulation(system, pos, biases=[], timestep=2.0, temperature=300.0,
+                         thermostat=False, deterministic=True) as sim_u:
+        u_phys_kJ = sim_u.potential_energy_kJ()
+        f_phys = sim_u.forces()
+
+    # 2. Measure standalone harmonic restraint energy and forces
+    r_only = AcemdHarmonicRestraint(variables[0], center=0.5, k=120.0)
+    with AcemdSimulation(system, pos, biases=[r_only], timestep=2.0, temperature=300.0,
+                         thermostat=False, deterministic=True) as sim_r:
+        u_with_r_kJ = sim_r.potential_energy_kJ()
+        f_with_r = sim_r.forces()
+    r_only.close()
+    e_restraint_kJ = u_with_r_kJ - u_phys_kJ
+    f_restraint = f_with_r - f_phys
+
+    # 3. Attach both AcemdHarmonicRestraint and AcemdOPESExpanded with known DeltaF
+    temps = [300.0, 330.0, 370.0]
+    kT = 300.0 * unit.MOLAR_GAS_CONSTANT_R.value_in_unit(unit.kilojoule_per_mole / unit.kelvin)
+    slopes = [(300.0 / t - 1.0) / kT for t in temps]
+    # Choose DeltaF near d_k * U so all temperatures have nontrivial Boltzmann weights
+    delta_f = [kT * d * u_phys_kJ for d in slopes]
+
+    r_both = AcemdHarmonicRestraint(variables[0], center=0.5, k=120.0)
+    exp_bias = AcemdOPESExpanded(MultiThermal(temperatures=temps), temperature=300.0, pace=100)
+    exp_bias.set_parameters(temps, delta_f)
+
+    with AcemdSimulation(system, pos, biases=[r_both, exp_bias], timestep=2.0, temperature=300.0,
+                         thermostat=False, deterministic=True) as sim_both:
+        u_total_kJ = sim_both.potential_energy_kJ()
+        f_total = sim_both.forces()
+        st = exp_bias.state()
+    r_both.close()
+    exp_bias.close()
+
+    # Analytical V(U) and dV/dU
+    exps = [-d * u_phys_kJ + f / kT for d, f in zip(slopes, delta_f)]
+    top = max(exps)
+    ws = [math.exp(x - top) for x in exps]
+    v_ref = -kT * (top + math.log(sum(ws) / len(ws)))
+    dv_du_ref = kT * sum(d * w for d, w in zip(slopes, ws)) / sum(ws)
+
+    assert abs(st["phys_energy_kJ"] - u_phys_kJ) < 1e-6
+    assert abs(st["energy_kJ"] - v_ref) < 1e-10
+    assert abs(st["dV_dU"] - dv_du_ref) < 1e-12
+    assert abs(u_total_kJ - (u_phys_kJ + e_restraint_kJ + v_ref)) < 1e-6
+
+    # Physical forces must be scaled by (1 + dV/dU); restraint force must NOT be scaled!
+    expected_f = (1.0 + dv_du_ref) * f_phys + f_restraint
+    assert abs(dv_du_ref) > 0.05  # nontrivial scaling
+    assert np.max(np.abs(f_total - expected_f)) < 5e-4
+
+
+def test_opes_expanded_multistep_auto_temp_steps_and_npt(tmp_path):
+    """AcemdOPESExpanded runs auto temp_steps estimation, updates DeltaF on GPU inside CUDA graphs + NPT."""
+    from plumm import MultiThermal
+    from plumm.acemd import AcemdOPESExpanded, AcemdSimulation
+    from plumm.io import read_table
+
+    system, pos = _solvated_alanine_periodic()
+    system.addForce(mm.MonteCarloBarostat(1.0 * unit.bar, 300.0 * unit.kelvin, 25))
+    out_dir = tmp_path / "opesX"
+
+    with AcemdOPESExpanded(
+        MultiThermal(temp_max=370.0), temperature=300.0, pace=10, observation_steps=5,
+        print_stride=2, report_interval=10, output_dir=out_dir,
+    ) as bias:
+        with AcemdSimulation(system, pos, biases=[bias], timestep=2.0, temperature=300.0,
+                             damping=1.0, thermostat=True, barostat=True, seed=123) as sim:
+            sim.step(120)
+            st = bias.state()
+            sim.flush_outputs()
+
+        assert st["count"] >= 2
+        assert not st["automatic"]
+        assert st["counter"] == 8  # init at step 50 (counter=1), then steps 60,70,80,90,100,110,120 -> 8
+        assert np.all(np.isfinite(st["delta_f_values"]))
+        assert math.isfinite(st["rct"])
+        assert st["temperatures"][0] == pytest.approx(300.0, rel=1e-6)
+        assert st["temperatures"][-1] == pytest.approx(370.0, rel=1e-6)
+
+    cv_fields, _, cv_data = read_table(out_dir / "COLVAR")
+    df_fields, df_consts, df_data = read_table(out_dir / "DELTAFS")
+    assert cv_fields == ["time", "ene", "opesX.bias"]
+    assert len(cv_data) == 13  # steps 0, 10, ..., 120
+    assert df_fields[:2] == ["time", "rct"]
+    assert len(df_fields) == 2 + st["count"]
+    assert df_consts["print_stride"] == "2"
+    assert len(df_data) >= 4
+
+
+def test_mpi_replica_exchange_matches_in_process_hrex(tmp_path):
+    """AcemdMPIReplicaExchange (collective pairwise sendrecv + allgather) matches AcemdReplicaExchange exactly."""
+    import queue
+    import threading
+    from plumm.acemd import AcemdHarmonicRestraint, AcemdMPIReplicaExchange, AcemdReplicaExchange, AcemdSimulation
+
+    # In-process multi-thread MPI communicator faithfully implementing MPI_COMM_WORLD semantics.
+    class _LocalCommHub:
+        def __init__(self, size):
+            self.size = size
+            self.barrier = threading.Barrier(size)
+            self.shared = {}
+            self.mailboxes = {(s, d, t): queue.Queue() for s in range(size) for d in range(size) for t in (10, 11)}
+
+    class _LocalComm:
+        def __init__(self, hub, rank):
+            self._hub, self._rank = hub, rank
+
+        def Get_rank(self):
+            return self._rank
+
+        def Get_size(self):
+            return self._hub.size
+
+        def Barrier(self):
+            self._hub.barrier.wait()
+
+        def bcast(self, value, root=0):
+            if self._rank == root:
+                self._hub.shared["bcast"] = value
+            self._hub.barrier.wait()
+            out = self._hub.shared["bcast"]
+            self._hub.barrier.wait()
+            return out
+
+        def allgather(self, value):
+            self._hub.shared[("ag", self._rank)] = value
+            self._hub.barrier.wait()
+            out = [self._hub.shared[("ag", r)] for r in range(self._hub.size)]
+            self._hub.barrier.wait()
+            return out
+
+        def sendrecv(self, sendobj, dest, sendtag, source, recvtag):
+            self._hub.mailboxes[(self._rank, dest, sendtag)].put(sendobj)
+            return self._hub.mailboxes[(source, self._rank, recvtag)].get()
+
+    hub = _LocalCommHub(2)
+    mpi_out = tmp_path / "mpi_hrex"
+    errors = []
+
+    def worker(rank):
+        try:
+            comm = _LocalComm(hub, rank)
+            _, system, pos, variables = alanine()
+            center = -1.2 if rank == 0 else -1.1
+            bias = AcemdHarmonicRestraint(variables[0], center=center, k=5.0)
+            sim = AcemdSimulation(system, pos, biases=[bias], timestep=2.0, temperature=300.0, seed=101 + rank)
+            with AcemdMPIReplicaExchange(
+                sim, bias, temperature=300.0, exchange_interval=50,
+                seed=77, output_dir=mpi_out, bias_order="consistent", comm=comm,
+            ) as hrex:
+                hrex.step(200)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(r,)) for r in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
+
+    ex_fields, _, ex_data = read_table(mpi_out / "EXCHANGES")
+    ri_fields, _, ri_data = read_table(mpi_out / "REPLICA_INDEX")
+    assert ex_fields == ["time", "step", "replica_a", "replica_b", "delta", "probability", "accepted"]
+    assert ri_fields == ["time", "step", "r0", "r1"]
+    assert len(ex_data) == 2
+    assert len(ri_data) == 4
+
+    # Deterministic bit-for-bit parity with in-process AcemdReplicaExchange
+    _, sys0, pos0, v0 = alanine()
+    _, sys1, pos1, v1 = alanine()
+    b0 = AcemdHarmonicRestraint(v0[0], center=-1.2, k=5.0)
+    b1 = AcemdHarmonicRestraint(v1[0], center=-1.1, k=5.0)
+    sims = [
+        AcemdSimulation(sys0, pos0, biases=[b0], timestep=2.0, temperature=300.0, seed=101),
+        AcemdSimulation(sys1, pos1, biases=[b1], timestep=2.0, temperature=300.0, seed=102),
+    ]
+    ref_out = tmp_path / "ref_hrex"
+    with AcemdReplicaExchange(sims, [b0, b1], temperature=300.0, exchange_interval=50,
+                              seed=77, output_dir=ref_out, bias_order="consistent") as hrex:
+        hrex.step(200)
+    _, _, ex_ref = read_table(ref_out / "EXCHANGES")
+    _, _, ri_ref = read_table(ref_out / "REPLICA_INDEX")
+    assert np.allclose(ex_data, ex_ref, rtol=1e-5, atol=1e-5)
+    assert np.array_equal(ri_data, ri_ref)
+
+
+def test_mpi_replica_exchange_mpirun_subprocess(tmp_path):
+    """Real 2-rank mpirun test for AcemdMPIReplicaExchange (skipped if host mpirun/mpi4py PMI disagrees)."""
+    import shutil
+    import subprocess
+
+    mpirun = shutil.which("mpirun")
+    if mpirun is None:
+        pytest.skip("mpirun not available")
+    env = os.environ.copy()
+    env.setdefault("OMPI_ALLOW_RUN_AS_ROOT", "1")
+    env.setdefault("OMPI_ALLOW_RUN_AS_ROOT_CONFIRM", "1")
+    probe = subprocess.run(
+        [mpirun, "-np", "2", sys.executable, "-c",
+         "from mpi4py import MPI; import sys; sys.exit(0 if MPI.COMM_WORLD.Get_size() == 2 else 2)"],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    if probe.returncode != 0:
+        pytest.skip("mpirun -np 2 does not form a 2-rank mpi4py communicator on this host")
+
+    script = tmp_path / "run_mpi_hrex.py"
+    mpi_out = tmp_path / "mpi_hrex"
+    script.write_text(f"""
+from mpi4py import MPI
+from plumm.acemd import AcemdHarmonicRestraint, AcemdMPIReplicaExchange, AcemdSimulation
+from plumm.systems import alanine
+
+comm = MPI.COMM_WORLD
+rank = comm.Get_rank()
+_, system, pos, variables = alanine()
+bias = AcemdHarmonicRestraint(variables[0], center=-1.2 if rank == 0 else -1.1, k=5.0)
+sim = AcemdSimulation(system, pos, biases=[bias], timestep=2.0, temperature=300.0, seed=101 + rank)
+with AcemdMPIReplicaExchange(sim, bias, temperature=300.0, exchange_interval=50,
+                             seed=77, output_dir={str(mpi_out)!r}, bias_order="consistent", comm=comm) as hrex:
+    hrex.step(200)
+""")
+    res = subprocess.run(
+        [mpirun, "-np", "2", sys.executable, str(script)],
+        env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert res.returncode == 0, f"mpirun failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    _, _, ex_data = read_table(mpi_out / "EXCHANGES")
+    assert len(ex_data) == 2
+
+
+def test_read_plumed_acemd_end_to_end(tmp_path):
+    """read_plumed_acemd translates a FIT_TO_TEMPLATE + funnel + NV9 + RMSD + OPES_EXPANDED plumed.dat."""
+    from plumm.acemd import AcemdOPESExpanded, AcemdOPESExplore, AcemdSimulation, read_plumed_acemd
+
+    system, pos = _solvated_alanine_periodic()
+    pos_nm = pos.value_in_unit(unit.nanometer)
+    tmpl = [4, 6, 8, 10, 14, 16, 18]
+    pdb_lines = [
+        f"ATOM  {a + 1:5d}  CA  ALA X{i + 1:4d}    {pos_nm[a, 0]*10:8.3f}{pos_nm[a, 1]*10:8.3f}{pos_nm[a, 2]*10:8.3f}  1.00  1.00"
+        for i, a in enumerate(tmpl)
+    ]
+    (tmp_path / "fit.pdb").write_text("\n".join(pdb_lines) + "\nEND\n")
+    v1 = pos_nm[tmpl].mean(axis=0) - np.array([0.0, 0.0, 0.2])
+    v9 = pos_nm[tmpl].mean(axis=0)
+    n_atoms = system.getNumParticles()
+    (tmp_path / "plumed.dat").write_text(f"""
+FIT_TO_TEMPLATE STRIDE=1 REFERENCE=fit.pdb TYPE=OPTIMAL
+WO: GROUP ATOMS=23-{n_atoms}:3
+v1: FIXEDATOM AT={v1[0]:.4f},{v1[1]:.4f},{v1[2]:.4f}
+v9: FIXEDATOM AT={v9[0]:.4f},{v9[1]:.4f},{v9[2]:.4f}
+lig: CENTER ATOMS=2,6,10,16
+d1: DISTANCE ATOMS=v1,lig COMPONENTS
+radius: MATHEVAL ARG=d1.x,d1.y VAR=x,y FUNC=sqrt(x*x+y*y) PERIODIC=NO
+funnel: MATHEVAL ARG=radius,d1.z VAR=r,z FUNC=(r-(0.9)+0.5*z)*step(-z+1.2)+(r-0.3)*step(z-1.2) PERIODIC=NO
+UPPER_WALLS AT=0 ARG=funnel KAPPA=1000.0 LABEL=funnelwall
+UPPER_WALLS AT=2.0 ARG=d1.z KAPPA=1000.0 EXP=2 LABEL=upper_wall
+LOWER_WALLS AT=-0.5 ARG=d1.z KAPPA=1000.0 EXP=2 LABEL=lower_wall
+NV9: COORDINATION GROUPA=v9 GROUPB=WO SWITCH={{RATIONAL D_0=0.0 R_0=0.25 NN=2 MM=6 D_MAX=0.6}} NLIST NL_CUTOFF=2.0 NL_STRIDE=20
+rmsdINIT: RMSD REFERENCE=fit.pdb TYPE=OPTIMAL
+rmsdwallINIT: UPPER_WALLS ARG=rmsdINIT AT=0.2 KAPPA=1000.0 EXP=2 OFFSET=0
+ene: ENERGY
+ecv: ECV_MULTITHERMAL ARG=ene TEMP_MAX=350 TEMP_STEPS=4
+opesX: OPES_EXPANDED ARG=ecv.* PACE=10
+OPES_METAD_EXPLORE LABEL=opes ARG=d1.z,radius SIGMA=0.05,0.05 PACE=20 BARRIER=20
+OPES_METAD_EXPLORE LABEL=opesE1 ARG=NV9 SIGMA=0.1 PACE=20 BARRIER=3
+""")
+    grids = {
+        "d1.z": (-1.5, 3.0, 46),
+        "radius": (0.0, 2.0, 41),
+        "NV9": (0.0, 30.0, 61),
+    }
+    wall_bounds = {"funnel": (-2.0, 2.0), "d1.z": (-1.5, 3.0), "rmsdINIT": (0.0, 1.0)}
+    parsed = read_plumed_acemd(
+        tmp_path / "plumed.dat", system, tmp_path / "out", temperature=300.0,
+        grids=grids, wall_bounds=wall_bounds, report={"opes": 20, "opesE1": 20, "opesX": 10},
+    )
+    assert any(isinstance(b, AcemdOPESExpanded) for b in parsed.biases)
+    assert sum(isinstance(b, AcemdOPESExplore) for b in parsed.biases) == 2
+    try:
+        with AcemdSimulation(system, pos, biases=parsed.biases, timestep=2.0, temperature=300.0, seed=55) as sim:
+            sim.step(40)
+            e = sim.potential_energy_kJ()
+            assert math.isfinite(e)
+            sim.flush_outputs()
+    finally:
+        for b in parsed.biases:
+            b.close()
+

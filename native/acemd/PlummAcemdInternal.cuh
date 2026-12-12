@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-/* Match ACEMD 5 bias hook C ABI (acemd5_bias_api_version() == 1). */
+/* Match ACEMD 5 bias hook C ABI (acemd5_bias_api_version() == 2). */
 #define ACEMD5_BIAS_PHASE_MD        0
 #define ACEMD5_BIAS_PHASE_STEP0     1
 #define ACEMD5_BIAS_PHASE_MINIMIZE  2
@@ -22,6 +22,10 @@
 #define ACEMD5_BIAS_STEP_OK               0
 #define ACEMD5_BIAS_STEP_DROP_GRAPHS      1
 #define ACEMD5_BIAS_STEP_RECOMPUTE_FORCES 2
+
+#define ACEMD5_BIAS_FLAG_POST_FORCE   1u
+#define ACEMD5_BIAS_FLAG_NEEDS_ENERGY 2u
+#define ACEMD5_BIAS_FLAG_SCALES_FORCE 4u
 
 struct acemd5_bias_context {
   const void* pos;
@@ -39,6 +43,10 @@ struct acemd5_bias_context {
   long long step_offset;
   double timestep_fs;
   void* stream;
+  const double* phys_energy_terms;
+  int num_phys_energy_terms;
+  double phys_energy_const;
+  float* phys_force_scale;
 };
 
 /* Reuse PLUMM's exact PLUMED RMSD and Switching logic verbatim on both host and device. */
@@ -939,6 +947,651 @@ __global__ void distribute_switching_centers_kernel(
 }
 
 /* -------------------------------------------------------------------------
+ * Kernel 4b: FittedFrame CVs (PLUMED FIT_TO_TEMPLATE TYPE=OPTIMAL)
+ *   - FrameDistance (mode 0): general Lepton expression via FP64 dual-number bytecode
+ *   - FrameCoordination (mode 1): exact RationalSwitch sum with sparse active-atom scatter
+ * ------------------------------------------------------------------------- */
+constexpr int kFrameStateSize = 33;  /* q(4), lambda(1), m(16), M(9), c(3) */
+constexpr int kFcBlockSize = 256;
+constexpr int kFcNumWarps = kFcBlockSize / 32;
+constexpr double kTwoOverSqrtPi = 1.12837916709551257390;
+
+struct Dual3 {
+  double v, dx, dy, dz;
+};
+
+__device__ __forceinline__ double eval_frame_expr(
+    const int* __restrict__ ops,
+    const int* __restrict__ args,
+    int n_ops,
+    const double* __restrict__ consts,
+    double x, double y, double z,
+    double grad[3]) {
+  Dual3 st[32];
+  int sp = 0;
+  for (int i = 0; i < n_ops; ++i) {
+    const int op = ops[i];
+    switch (op) {
+      case PLUMM_ACEMD_EXPR_PUSH_X:
+        st[sp++] = {x, 1.0, 0.0, 0.0};
+        break;
+      case PLUMM_ACEMD_EXPR_PUSH_Y:
+        st[sp++] = {y, 0.0, 1.0, 0.0};
+        break;
+      case PLUMM_ACEMD_EXPR_PUSH_Z:
+        st[sp++] = {z, 0.0, 0.0, 1.0};
+        break;
+      case PLUMM_ACEMD_EXPR_PUSH_CONST:
+        st[sp++] = {consts[args[i]], 0.0, 0.0, 0.0};
+        break;
+      case PLUMM_ACEMD_EXPR_ADD: {
+        const Dual3 b = st[--sp], a = st[--sp];
+        st[sp++] = {a.v + b.v, a.dx + b.dx, a.dy + b.dy, a.dz + b.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_SUB: {
+        const Dual3 b = st[--sp], a = st[--sp];
+        st[sp++] = {a.v - b.v, a.dx - b.dx, a.dy - b.dy, a.dz - b.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_MUL: {
+        const Dual3 b = st[--sp], a = st[--sp];
+        st[sp++] = {a.v * b.v, a.v * b.dx + b.v * a.dx, a.v * b.dy + b.v * a.dy, a.v * b.dz + b.v * a.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_DIV: {
+        const Dual3 b = st[--sp], a = st[--sp];
+        const double inv = 1.0 / b.v;
+        const double inv2 = inv * inv;
+        st[sp++] = {a.v * inv, (b.v * a.dx - a.v * b.dx) * inv2, (b.v * a.dy - a.v * b.dy) * inv2,
+                    (b.v * a.dz - a.v * b.dz) * inv2};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_POW: {
+        const Dual3 b = st[--sp], a = st[--sp];
+        const double val = pow(a.v, b.v);
+        if (b.dx == 0.0 && b.dy == 0.0 && b.dz == 0.0) {
+          const double s = (b.v == 0.0) ? 0.0 : b.v * pow(a.v, b.v - 1.0);
+          st[sp++] = {val, s * a.dx, s * a.dy, s * a.dz};
+        } else {
+          const double sa = (a.v != 0.0) ? val * b.v / a.v : 0.0;
+          const double sb = (a.v > 0.0) ? val * log(a.v) : 0.0;
+          st[sp++] = {val, sa * a.dx + sb * b.dx, sa * a.dy + sb * b.dy, sa * a.dz + sb * b.dz};
+        }
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_NEG: {
+        Dual3& a = st[sp - 1];
+        a.v = -a.v; a.dx = -a.dx; a.dy = -a.dy; a.dz = -a.dz;
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_SQRT: {
+        Dual3& a = st[sp - 1];
+        const double val = sqrt(a.v);
+        const double s = (val > 0.0) ? (0.5 / val) : 0.0;
+        a = {val, s * a.dx, s * a.dy, s * a.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_EXP: {
+        Dual3& a = st[sp - 1];
+        const double val = exp(a.v);
+        a = {val, val * a.dx, val * a.dy, val * a.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_LOG: {
+        Dual3& a = st[sp - 1];
+        const double inv = 1.0 / a.v;
+        a = {log(a.v), inv * a.dx, inv * a.dy, inv * a.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_SIN: {
+        Dual3& a = st[sp - 1];
+        const double c = cos(a.v);
+        a = {sin(a.v), c * a.dx, c * a.dy, c * a.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_COS: {
+        Dual3& a = st[sp - 1];
+        const double s = -sin(a.v);
+        a = {cos(a.v), s * a.dx, s * a.dy, s * a.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_TAN: {
+        Dual3& a = st[sp - 1];
+        const double c = cos(a.v);
+        const double s = 1.0 / (c * c);
+        a = {tan(a.v), s * a.dx, s * a.dy, s * a.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_ASIN: {
+        Dual3& a = st[sp - 1];
+        const double s = 1.0 / sqrt(1.0 - a.v * a.v);
+        a = {asin(a.v), s * a.dx, s * a.dy, s * a.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_ACOS: {
+        Dual3& a = st[sp - 1];
+        const double s = -1.0 / sqrt(1.0 - a.v * a.v);
+        a = {acos(a.v), s * a.dx, s * a.dy, s * a.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_ATAN: {
+        Dual3& a = st[sp - 1];
+        const double s = 1.0 / (1.0 + a.v * a.v);
+        a = {atan(a.v), s * a.dx, s * a.dy, s * a.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_SINH: {
+        Dual3& a = st[sp - 1];
+        const double c = cosh(a.v);
+        a = {sinh(a.v), c * a.dx, c * a.dy, c * a.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_COSH: {
+        Dual3& a = st[sp - 1];
+        const double s = sinh(a.v);
+        a = {cosh(a.v), s * a.dx, s * a.dy, s * a.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_TANH: {
+        Dual3& a = st[sp - 1];
+        const double c = cosh(a.v);
+        const double s = 1.0 / (c * c);
+        a = {tanh(a.v), s * a.dx, s * a.dy, s * a.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_ABS: {
+        Dual3& a = st[sp - 1];
+        const double s = (a.v >= 0.0) ? 1.0 : -1.0;
+        a = {fabs(a.v), s * a.dx, s * a.dy, s * a.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_STEP: {
+        Dual3& a = st[sp - 1];
+        a = {(a.v >= 0.0) ? 1.0 : 0.0, 0.0, 0.0, 0.0};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_DELTA: {
+        Dual3& a = st[sp - 1];
+        a = {(a.v == 0.0) ? 1.0 : 0.0, 0.0, 0.0, 0.0};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_MIN: {
+        const Dual3 b = st[--sp], a = st[--sp];
+        st[sp++] = (a.v < b.v) ? a : b;
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_MAX: {
+        const Dual3 b = st[--sp], a = st[--sp];
+        st[sp++] = (a.v > b.v) ? a : b;
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_ATAN2: {
+        const Dual3 b = st[--sp], a = st[--sp];
+        const double inv = 1.0 / (a.v * a.v + b.v * b.v);
+        st[sp++] = {atan2(a.v, b.v), (b.v * a.dx - a.v * b.dx) * inv,
+                    (b.v * a.dy - a.v * b.dy) * inv, (b.v * a.dz - a.v * b.dz) * inv};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_SELECT: {
+        const Dual3 b = st[--sp], a = st[--sp], cond = st[--sp];
+        st[sp++] = (cond.v != 0.0) ? a : b;
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_ERF: {
+        Dual3& a = st[sp - 1];
+        const double s = kTwoOverSqrtPi * exp(-a.v * a.v);
+        a = {erf(a.v), s * a.dx, s * a.dy, s * a.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_ERFC: {
+        Dual3& a = st[sp - 1];
+        const double s = -kTwoOverSqrtPi * exp(-a.v * a.v);
+        a = {erfc(a.v), s * a.dx, s * a.dy, s * a.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_SQUARE: {
+        Dual3& a = st[sp - 1];
+        const double s = 2.0 * a.v;
+        a = {a.v * a.v, s * a.dx, s * a.dy, s * a.dz};
+        break;
+      }
+      case PLUMM_ACEMD_EXPR_CUBE: {
+        Dual3& a = st[sp - 1];
+        const double s = 3.0 * a.v * a.v;
+        a = {a.v * a.v * a.v, s * a.dx, s * a.dy, s * a.dz};
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  const Dual3 res = (sp > 0) ? st[sp - 1] : Dual3{0.0, 0.0, 0.0, 0.0};
+  grad[0] = res.dx;
+  grad[1] = res.dy;
+  grad[2] = res.dz;
+  return res.v;
+}
+
+/* One block per unique FittedFrame template: makes template whole, computes c, rr01, and Kearsley M, q, lambda, m. */
+__global__ void eval_frame_templates_kernel(
+    const float4* __restrict__ pos, const float4* __restrict__ pos_lo,
+    const int4* __restrict__ images, int nonperiodic,
+    double box_x, double box_y, double box_z,
+    double tilt_x, double tilt_y, double tilt_z,
+    const int* __restrict__ tmpl_info,        /* 3 * num_templates: [start, n, pbc] */
+    const int* __restrict__ tmpl_atoms,
+    const double* __restrict__ tmpl_ref_w,    /* 4 * total_atoms: [rx, ry, rz, w] */
+    double* __restrict__ tmpl_scratch,        /* 3 * total_atoms */
+    double* __restrict__ tmpl_state) {        /* 33 * num_templates */
+  __shared__ double warp_sums[3 * kNumWarps];
+  __shared__ double warp_many[9 * kNumWarps];
+
+  const int t = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int start = tmpl_info[3 * t + 0];
+  const int n = tmpl_info[3 * t + 1];
+  const int use_pbc = (tmpl_info[3 * t + 2] && !nonperiodic) ? 1 : 0;
+
+  const float lx_f = (float)box_x, ly_f = (float)box_y, lz_f = (float)box_z;
+  const float tx_f = (float)tilt_x, ty_f = (float)tilt_y, tz_f = (float)tilt_z;
+  const double ax = box_x * kAngstromToNm, by = box_y * kAngstromToNm, cz = box_z * kAngstromToNm;
+  const double bx = tilt_x * kAngstromToNm, cx = tilt_y * kAngstromToNm, cy = tilt_z * kAngstromToNm;
+  const double box[9] = {ax, 0, 0, bx, by, 0, cx, cy, cz};
+  const double recip[3] = {1.0 / ax, 1.0 / by, 1.0 / cz};
+
+  double first[3];
+  load_atom_nm(tmpl_atoms[start], pos, pos_lo, images, nonperiodic,
+               lx_f, ly_f, lz_f, tx_f, ty_f, tz_f, first);
+
+  const int run = (n + kBlockSize - 1) / kBlockSize;
+  const int lo = min(n, tid * run);
+  const int hi = min(n, lo + run);
+  double total[3] = {0.0, 0.0, 0.0};
+  for (int i = max(lo, 1); i < hi; ++i) {
+    double p[3], q[3], d[3];
+    load_atom_nm(tmpl_atoms[start + i], pos, pos_lo, images, nonperiodic,
+                 lx_f, ly_f, lz_f, tx_f, ty_f, tz_f, p);
+    load_atom_nm(tmpl_atoms[start + i - 1], pos, pos_lo, images, nonperiodic,
+                 lx_f, ly_f, lz_f, tx_f, ty_f, tz_f, q);
+    for (int k = 0; k < 3; ++k) d[k] = p[k] - q[k];
+    if (use_pbc) plummMinimumImage(d, box, recip);
+    for (int k = 0; k < 3; ++k) {
+      tmpl_scratch[3 * (start + i) + k] = d[k];
+      total[k] += d[k];
+    }
+  }
+  double scanned[3] = {total[0], total[1], total[2]};
+  block_inclusive_scan3(scanned, warp_sums);
+
+  double whole[3];
+  for (int k = 0; k < 3; ++k) whole[k] = first[k] + scanned[k] - total[k];
+  double center[3] = {0.0, 0.0, 0.0};
+  for (int i = lo; i < hi; ++i) {
+    const double w = tmpl_ref_w[4 * (start + i) + 3];
+    for (int k = 0; k < 3; ++k) {
+      if (i > 0) whole[k] += tmpl_scratch[3 * (start + i) + k];
+      tmpl_scratch[3 * (start + i) + k] = whole[k];
+      center[k] += w * whole[k];
+    }
+  }
+  block_reduce_many(center, 3, warp_many);
+
+  double rr01[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+  for (int i = tid; i < n; i += kBlockSize) {
+    const int j = start + i;
+    const double w = tmpl_ref_w[4 * j + 3];
+    const double dx = tmpl_scratch[3 * j + 0] - center[0];
+    const double dy = tmpl_scratch[3 * j + 1] - center[1];
+    const double dz = tmpl_scratch[3 * j + 2] - center[2];
+    const double rx = tmpl_ref_w[4 * j + 0];
+    const double ry = tmpl_ref_w[4 * j + 1];
+    const double rz = tmpl_ref_w[4 * j + 2];
+    rr01[0] += w * dx * rx; rr01[1] += w * dx * ry; rr01[2] += w * dx * rz;
+    rr01[3] += w * dy * rx; rr01[4] += w * dy * ry; rr01[5] += w * dy * rz;
+    rr01[6] += w * dz * rx; rr01[7] += w * dz * ry; rr01[8] += w * dz * rz;
+  }
+  block_reduce_many(rr01, 9, warp_many);
+
+  if (tid == 0) {
+    double M[9], q[4], m[4][4];
+    const double lambda = plummPlumedRotation(rr01, M, q, m);
+    double* st = tmpl_state + kFrameStateSize * t;
+    for (int c = 0; c < 4; ++c) st[c] = q[c];
+    st[4] = lambda;
+    for (int a = 0; a < 4; ++a)
+      for (int b = 0; b < 4; ++b)
+        st[5 + 4 * a + b] = m[a][b];
+    for (int c = 0; c < 9; ++c) st[21 + c] = M[c];
+    for (int c = 0; c < 3; ++c) st[30 + c] = center[c];
+  }
+}
+
+/* One block per FrameDistance CV: evaluates expression and writes unit forces (-d(cv)/dx) for point and template. */
+__global__ void eval_frame_dist_kernel(
+    const float4* __restrict__ pos, const float4* __restrict__ pos_lo,
+    const int4* __restrict__ images, int nonperiodic,
+    double box_x, double box_y, double box_z,
+    double tilt_x, double tilt_y, double tilt_z,
+    const int* __restrict__ tmpl_info,
+    const double* __restrict__ tmpl_ref_w,
+    const double* __restrict__ tmpl_state,
+    const int* __restrict__ fd_info,          /* 9 * num_fd: [cv, tmpl, pt_start, n_pt, flags, op_start, n_ops, c_start, tf_start] */
+    const double* __restrict__ fd_u,          /* 3 * num_fd */
+    const int* __restrict__ fd_point_atoms,
+    const double* __restrict__ fd_point_weights,
+    const int* __restrict__ fd_expr_ops,
+    const int* __restrict__ fd_expr_args,
+    const double* __restrict__ fd_expr_consts,
+    double* __restrict__ raw_values,
+    double* __restrict__ fd_point_forces,
+    double* __restrict__ fd_tmpl_forces) {
+  __shared__ double shared[12];  /* d_drr01[9], gc[3] */
+
+  const int f = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int* in = fd_info + 9 * f;
+  const int cv_idx = in[0];
+  const int tmpl_idx = in[1];
+  const int pt_start = in[2];
+  const int n_pt = in[3];
+  const int flags = in[4];
+  const int op_start = in[5];
+  const int n_ops = in[6];
+  const int c_start = in[7];
+  const int tf_start = in[8];
+
+  const int t_start = tmpl_info[3 * tmpl_idx + 0];
+  const int n_tmpl = tmpl_info[3 * tmpl_idx + 1];
+
+  if (tid == 0) {
+    const float lx_f = (float)box_x, ly_f = (float)box_y, lz_f = (float)box_z;
+    const float tx_f = (float)tilt_x, ty_f = (float)tilt_y, tz_f = (float)tilt_z;
+    const double ax = box_x * kAngstromToNm, by = box_y * kAngstromToNm, cz = box_z * kAngstromToNm;
+    const double bx = tilt_x * kAngstromToNm, cx = tilt_y * kAngstromToNm, cy = tilt_z * kAngstromToNm;
+    const double box[9] = {ax, 0, 0, bx, by, 0, cx, cy, cz};
+    const double recip[3] = {1.0 / ax, 1.0 / by, 1.0 / cz};
+
+    const double* st = tmpl_state + kFrameStateSize * tmpl_idx;
+    double q[4], m[4][4], M[9], center[3];
+    for (int c = 0; c < 4; ++c) q[c] = st[c];
+    const double lambda = st[4];
+    for (int a = 0; a < 4; ++a)
+      for (int b = 0; b < 4; ++b)
+        m[a][b] = st[5 + 4 * a + b];
+    for (int c = 0; c < 9; ++c) M[c] = st[21 + c];
+    for (int c = 0; c < 3; ++c) center[c] = st[30 + c];
+
+    const double* u = fd_u + 3 * f;
+    double origin_lab[3];
+    for (int c = 0; c < 3; ++c)
+      origin_lab[c] = center[c] + M[3 * c + 0] * u[0] + M[3 * c + 1] * u[1] + M[3 * c + 2] * u[2];
+
+    const int use_pbc = ((flags & 1) && !nonperiodic) ? 1 : 0;
+    const int pt_pbc = ((flags & 2) && !nonperiodic) ? 1 : 0;
+
+    double prev[3], offset[3] = {0.0, 0.0, 0.0}, point[3];
+    load_atom_nm(fd_point_atoms[pt_start], pos, pos_lo, images, nonperiodic,
+                 lx_f, ly_f, lz_f, tx_f, ty_f, tz_f, prev);
+    const double w0 = fd_point_weights[pt_start];
+    for (int c = 0; c < 3; ++c) point[c] = w0 * prev[c];
+    for (int j = 1; j < n_pt; ++j) {
+      double p[3], prev_j[3], dp[3];
+      load_atom_nm(fd_point_atoms[pt_start + j], pos, pos_lo, images, nonperiodic,
+                   lx_f, ly_f, lz_f, tx_f, ty_f, tz_f, p);
+      if (pt_pbc) {
+        load_atom_nm(fd_point_atoms[pt_start + j - 1], pos, pos_lo, images, nonperiodic,
+                     lx_f, ly_f, lz_f, tx_f, ty_f, tz_f, prev_j);
+        for (int c = 0; c < 3; ++c) dp[c] = p[c] - prev_j[c];
+        plummMinimumImage(dp, box, recip);
+        for (int c = 0; c < 3; ++c) {
+          offset[c] += dp[c];
+          p[c] = prev[c] + offset[c];
+        }
+      }
+      const double wj = fd_point_weights[pt_start + j];
+      for (int c = 0; c < 3; ++c) point[c] += wj * p[c];
+    }
+
+    double d[3], comp[3], gf[3], h[3];
+    for (int c = 0; c < 3; ++c) d[c] = point[c] - origin_lab[c];
+    if (use_pbc) plummMinimumImage(d, box, recip);
+    for (int c = 0; c < 3; ++c) comp[c] = M[c] * d[0] + M[3 + c] * d[1] + M[6 + c] * d[2];
+
+    raw_values[cv_idx] = eval_frame_expr(
+        fd_expr_ops + op_start, fd_expr_args + op_start, n_ops, fd_expr_consts + c_start,
+        comp[0], comp[1], comp[2], gf);
+
+    for (int c = 0; c < 3; ++c)
+      h[c] = M[3 * c + 0] * gf[0] + M[3 * c + 1] * gf[1] + M[3 * c + 2] * gf[2];
+
+    double gM[9];
+    for (int a = 0; a < 3; ++a)
+      for (int b = 0; b < 3; ++b)
+        gM[3 * a + b] = d[a] * gf[b] - h[a] * u[b];
+    plummPlumedRotationGradient(gM, q, lambda, m, shared);
+    for (int c = 0; c < 3; ++c) shared[9 + c] = -h[c];
+
+    for (int j = 0; j < n_pt; ++j) {
+      const double wj = fd_point_weights[pt_start + j];
+      for (int c = 0; c < 3; ++c)
+        fd_point_forces[3 * (pt_start + j) + c] = -wj * h[c];
+    }
+  }
+  __syncthreads();
+
+  double out[9], gc[3];
+  for (int c = 0; c < 9; ++c) out[c] = shared[c];
+  for (int c = 0; c < 3; ++c) gc[c] = shared[9 + c];
+  for (int i = tid; i < n_tmpl; i += kBlockSize) {
+    const int tj = t_start + i;
+    const int fj = tf_start + i;
+    const double w = tmpl_ref_w[4 * tj + 3];
+    const double rx = tmpl_ref_w[4 * tj + 0];
+    const double ry = tmpl_ref_w[4 * tj + 1];
+    const double rz = tmpl_ref_w[4 * tj + 2];
+    for (int a = 0; a < 3; ++a) {
+      fd_tmpl_forces[3 * fj + a] = -w * (out[3 * a + 0] * rx + out[3 * a + 1] * ry + out[3 * a + 2] * rz + gc[a]);
+    }
+  }
+}
+
+__global__ void zero_frame_coord_kernel(
+    const int* __restrict__ fc_info,
+    int num_fc,
+    double* __restrict__ raw_values,
+    double* __restrict__ fc_origin_h,
+    int* __restrict__ fc_active_count) {
+  const int fc = threadIdx.x;
+  if (fc >= num_fc) return;
+  const int cv_idx = fc_info[6 * fc + 0];
+  raw_values[cv_idx] = 0.0;
+  fc_origin_h[3 * fc + 0] = 0.0;
+  fc_origin_h[3 * fc + 1] = 0.0;
+  fc_origin_h[3 * fc + 2] = 0.0;
+  fc_active_count[fc] = 0;
+}
+
+__global__ void eval_frame_coord_pairs_kernel(
+    const float4* __restrict__ pos, const float4* __restrict__ pos_lo,
+    const int4* __restrict__ images, int nonperiodic,
+    double box_x, double box_y, double box_z,
+    double tilt_x, double tilt_y, double tilt_z,
+    const double* __restrict__ tmpl_state,
+    const double* __restrict__ fc_u,
+    const double* __restrict__ fc_switches,
+    const int* __restrict__ fc_partners,
+    int fc_idx, int cv_idx, int tmpl_idx,
+    int partner_start, int num_partners, int pbc,
+    double* __restrict__ raw_values,
+    double* __restrict__ fc_origin_h,
+    int* __restrict__ fc_active_count,
+    int* __restrict__ fc_active_atoms,
+    double* __restrict__ fc_active_forces) {
+  __shared__ double warp_sum[kFcNumWarps];
+  __shared__ double warp_hx[kFcNumWarps];
+  __shared__ double warp_hy[kFcNumWarps];
+  __shared__ double warp_hz[kFcNumWarps];
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+
+  const float lx_f = (float)box_x, ly_f = (float)box_y, lz_f = (float)box_z;
+  const float tx_f = (float)tilt_x, ty_f = (float)tilt_y, tz_f = (float)tilt_z;
+  const double ax = box_x * kAngstromToNm, by = box_y * kAngstromToNm, cz = box_z * kAngstromToNm;
+  const double bx = tilt_x * kAngstromToNm, cx = tilt_y * kAngstromToNm, cy = tilt_z * kAngstromToNm;
+  const double box[9] = {ax, 0, 0, bx, by, 0, cx, cy, cz};
+  const double recip[3] = {1.0 / ax, 1.0 / by, 1.0 / cz};
+  const int use_pbc = (pbc && !nonperiodic) ? 1 : 0;
+
+  const double* st = tmpl_state + kFrameStateSize * tmpl_idx;
+  const double* M = st + 21;
+  const double* center = st + 30;
+  const double* u = fc_u + 3 * fc_idx;
+  double origin_lab[3];
+  for (int c = 0; c < 3; ++c)
+    origin_lab[c] = center[c] + M[3 * c + 0] * u[0] + M[3 * c + 1] * u[1] + M[3 * c + 2] * u[2];
+
+  double sw[kSwitchSize];
+  for (int j = 0; j < kSwitchSize; ++j) sw[j] = fc_switches[kSwitchSize * fc_idx + j];
+  const double dmax2 = sw[4];
+
+  double local_sum = 0.0;
+  double hx = 0.0, hy = 0.0, hz = 0.0;
+  const int stride = gridDim.x * blockDim.x;
+  for (int item = blockIdx.x * blockDim.x + tid; item < num_partners; item += stride) {
+    const int atom = fc_partners[partner_start + item];
+    double p[3], d[3];
+    load_atom_nm(atom, pos, pos_lo, images, nonperiodic,
+                 lx_f, ly_f, lz_f, tx_f, ty_f, tz_f, p);
+    d[0] = p[0] - origin_lab[0];
+    d[1] = p[1] - origin_lab[1];
+    d[2] = p[2] - origin_lab[2];
+    if (use_pbc) plummMinimumImage(d, box, recip);
+    const double r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    if (r2 >= dmax2) continue;
+    double dfunc = 0.0;
+    local_sum += plummSwitchSqr(sw, r2, &dfunc);
+    if (dfunc != 0.0) {
+      const double fx = -dfunc * d[0];
+      const double fy = -dfunc * d[1];
+      const double fz = -dfunc * d[2];
+      const int slot = atomicAdd(fc_active_count + fc_idx, 1);
+      const int dst = partner_start + slot;
+      fc_active_atoms[dst] = atom;
+      fc_active_forces[3 * dst + 0] = fx;
+      fc_active_forces[3 * dst + 1] = fy;
+      fc_active_forces[3 * dst + 2] = fz;
+      hx += fx;
+      hy += fy;
+      hz += fz;
+    }
+  }
+
+  local_sum = warp_reduce_sum(local_sum);
+  hx = warp_reduce_sum(hx);
+  hy = warp_reduce_sum(hy);
+  hz = warp_reduce_sum(hz);
+  if (lane == 0) {
+    warp_sum[warp] = local_sum;
+    warp_hx[warp] = hx;
+    warp_hy[warp] = hy;
+    warp_hz[warp] = hz;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    double s_tot = 0.0, hx_tot = 0.0, hy_tot = 0.0, hz_tot = 0.0;
+    for (int w = 0; w < kFcNumWarps; ++w) {
+      s_tot += warp_sum[w];
+      hx_tot += warp_hx[w];
+      hy_tot += warp_hy[w];
+      hz_tot += warp_hz[w];
+    }
+    if (s_tot != 0.0) atomicAdd(raw_values + cv_idx, s_tot);
+    if (hx_tot != 0.0) atomicAdd(fc_origin_h + 3 * fc_idx + 0, hx_tot);
+    if (hy_tot != 0.0) atomicAdd(fc_origin_h + 3 * fc_idx + 1, hy_tot);
+    if (hz_tot != 0.0) atomicAdd(fc_origin_h + 3 * fc_idx + 2, hz_tot);
+  }
+}
+
+__global__ void eval_frame_coord_back_kernel(
+    const int* __restrict__ tmpl_info,
+    const double* __restrict__ tmpl_ref_w,
+    const double* __restrict__ tmpl_state,
+    const int* __restrict__ fc_info,          /* 6 * num_fc: [cv, tmpl, pt_start, n_pt, pbc, tf_start] */
+    const double* __restrict__ fc_u,
+    const double* __restrict__ fc_origin_h,
+    double* __restrict__ fc_tmpl_forces) {
+  __shared__ double shared[12];  /* d_drr01[9], H[3] */
+  const int fc = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int* in = fc_info + 6 * fc;
+  const int tmpl_idx = in[1];
+  const int tf_start = in[5];
+  const int t_start = tmpl_info[3 * tmpl_idx + 0];
+  const int n_tmpl = tmpl_info[3 * tmpl_idx + 1];
+
+  if (tid == 0) {
+    const double* st = tmpl_state + kFrameStateSize * tmpl_idx;
+    double q[4], m[4][4];
+    for (int c = 0; c < 4; ++c) q[c] = st[c];
+    const double lambda = st[4];
+    for (int a = 0; a < 4; ++a)
+      for (int b = 0; b < 4; ++b)
+        m[a][b] = st[5 + 4 * a + b];
+    const double* H = fc_origin_h + 3 * fc;
+    const double* u = fc_u + 3 * fc;
+    double gM[9];
+    for (int a = 0; a < 3; ++a)
+      for (int b = 0; b < 3; ++b)
+        gM[3 * a + b] = H[a] * u[b];
+    plummPlumedRotationGradient(gM, q, lambda, m, shared);
+    for (int c = 0; c < 3; ++c) shared[9 + c] = H[c];
+  }
+  __syncthreads();
+
+  double out[9], gc[3];
+  for (int c = 0; c < 9; ++c) out[c] = shared[c];
+  for (int c = 0; c < 3; ++c) gc[c] = shared[9 + c];
+  for (int i = tid; i < n_tmpl; i += kBlockSize) {
+    const int tj = t_start + i;
+    const int fj = tf_start + i;
+    const double w = tmpl_ref_w[4 * tj + 3];
+    const double rx = tmpl_ref_w[4 * tj + 0];
+    const double ry = tmpl_ref_w[4 * tj + 1];
+    const double rz = tmpl_ref_w[4 * tj + 2];
+    for (int a = 0; a < 3; ++a) {
+      fc_tmpl_forces[3 * fj + a] = -w * (out[3 * a + 0] * rx + out[3 * a + 1] * ry + out[3 * a + 2] * rz + gc[a]);
+    }
+  }
+}
+
+__global__ void scatter_fc_active_forces_kernel(
+    const int* __restrict__ fc_active_count,
+    const int* __restrict__ fc_active_atoms,
+    const double* __restrict__ fc_active_forces,
+    const double* __restrict__ dEdcv,
+    int fc_idx, int cv_idx, int partner_start, int natoms,
+    float* __restrict__ force_ext) {
+  const double g = dEdcv[cv_idx];
+  if (g == 0.0) return;
+  const int count = fc_active_count[fc_idx];
+  const double coeff = g * kForceKjNmToKcalA;
+  const int stride = gridDim.x * blockDim.x;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
+    const int slot = partner_start + i;
+    const int atom = fc_active_atoms[slot];
+    const float fx = (float)(coeff * fc_active_forces[3 * slot + 0]);
+    const float fy = (float)(coeff * fc_active_forces[3 * slot + 1]);
+    const float fz = (float)(coeff * fc_active_forces[3 * slot + 2]);
+    if (fx != 0.0f) atomicAdd(force_ext + atom, fx);
+    if (fy != 0.0f) atomicAdd(force_ext + natoms + atom, fy);
+    if (fz != 0.0f) atomicAdd(force_ext + 2 * natoms + atom, fz);
+  }
+}
+
+/* -------------------------------------------------------------------------
  * Kernel 5: Scatter dE/d(cv) * unit_forces into ACEMD's planar force_ext
  * ------------------------------------------------------------------------- */
 __global__ void scatter_simple_forces_kernel(
@@ -1030,6 +1683,40 @@ struct CVSetSpec {
   std::vector<int> sw_pairs;           /* 2 * num_pairs (global slot or -global_center-1) */
   std::vector<int> sw_pair_switch;
   std::vector<double> sw_pair_terms;   /* 2 * num_pairs: [weight, reference] */
+
+  /* FittedFrame templates (deduplicated within CVSet) */
+  struct FrameTemplateMeta {
+    int start = 0, n = 0, pbc = 0;
+    double ref_center[3] = {0.0, 0.0, 0.0};
+  };
+  std::vector<FrameTemplateMeta> ft_meta;
+  std::vector<int> ft_info;            /* 3 * num_templates: [start, n, pbc] */
+  std::vector<int> ft_atoms;
+  std::vector<double> ft_ref_w;        /* 4 * total_tmpl_atoms: [rx, ry, rz, w] */
+
+  /* FrameDistance CVs (mode 0) */
+  std::vector<int> fd_info;            /* 9 * num_fd */
+  std::vector<double> fd_u;            /* 3 * num_fd */
+  std::vector<int> fd_point_atoms;
+  std::vector<int> fd_point_entry_cv;
+  std::vector<double> fd_point_weights;
+  std::vector<int> fd_tmpl_particles;
+  std::vector<int> fd_tmpl_entry_cv;
+  std::vector<int> fd_expr_ops;
+  std::vector<int> fd_expr_args;
+  std::vector<double> fd_expr_consts;
+
+  /* FrameCoordination CVs (mode 1) */
+  struct FrameCoordMeta {
+    int cv_idx = 0, tmpl_idx = 0, partner_start = 0, num_partners = 0, pbc = 0, tf_start = 0;
+  };
+  std::vector<FrameCoordMeta> fc_meta;
+  std::vector<int> fc_info;            /* 6 * num_fc */
+  std::vector<double> fc_u;            /* 3 * num_fc */
+  std::vector<double> fc_switches;     /* 16 * num_fc */
+  std::vector<int> fc_partners;
+  std::vector<int> fc_tmpl_particles;
+  std::vector<int> fc_tmpl_entry_cv;
 };
 
 /* GPU-resident CVSet evaluator owned by an OPES or Restraint object. */
@@ -1040,6 +1727,11 @@ struct CVSetRuntime {
   int num_groups = 0, num_group_entries = 0;
   std::vector<SwitchingCVSpec> sw_cvs;
   int num_sw_particles = 0, num_sw_centers = 0, num_sw_center_members = 0;
+
+  int num_ft = 0, num_ft_atoms = 0;
+  int num_fd = 0, num_fd_point_entries = 0, num_fd_tmpl_entries = 0;
+  std::vector<CVSetSpec::FrameCoordMeta> fc_meta;
+  int num_fc = 0, num_fc_partners = 0, num_fc_tmpl_entries = 0;
 
   double* d_raw_values = nullptr;
   double* d_derivs = nullptr;  /* dE/d(cv) in kJ/mol/(CV unit) */
@@ -1078,6 +1770,37 @@ struct CVSetRuntime {
   double* d_sw_center_forces = nullptr;
   double* d_sw_forces = nullptr;
 
+  int* d_ft_info = nullptr;
+  int* d_ft_atoms = nullptr;
+  double* d_ft_ref_w = nullptr;
+  double* d_ft_scratch = nullptr;
+  double* d_ft_state = nullptr;
+
+  int* d_fd_info = nullptr;
+  double* d_fd_u = nullptr;
+  int* d_fd_point_atoms = nullptr;
+  int* d_fd_point_entry_cv = nullptr;
+  double* d_fd_point_weights = nullptr;
+  double* d_fd_point_forces = nullptr;
+  int* d_fd_tmpl_particles = nullptr;
+  int* d_fd_tmpl_entry_cv = nullptr;
+  double* d_fd_tmpl_forces = nullptr;
+  int* d_fd_expr_ops = nullptr;
+  int* d_fd_expr_args = nullptr;
+  double* d_fd_expr_consts = nullptr;
+
+  int* d_fc_info = nullptr;
+  double* d_fc_u = nullptr;
+  double* d_fc_switches = nullptr;
+  int* d_fc_partners = nullptr;
+  double* d_fc_origin_h = nullptr;
+  int* d_fc_active_count = nullptr;
+  int* d_fc_active_atoms = nullptr;
+  double* d_fc_active_forces = nullptr;
+  int* d_fc_tmpl_particles = nullptr;
+  int* d_fc_tmpl_entry_cv = nullptr;
+  double* d_fc_tmpl_forces = nullptr;
+
   template <typename T>
   static bool upload_vec(const std::vector<T>& v, T*& dst) {
     if (v.empty()) { dst = nullptr; return true; }
@@ -1105,6 +1828,16 @@ struct CVSetRuntime {
     num_sw_particles = (int)s.sw_particles.size();
     num_sw_centers = (int)(s.sw_center_info.size() / 3);
     num_sw_center_members = (int)s.sw_center_members.size();
+
+    num_ft = (int)s.ft_meta.size();
+    num_ft_atoms = (int)s.ft_atoms.size();
+    num_fd = (int)(s.fd_info.size() / 9);
+    num_fd_point_entries = (int)s.fd_point_atoms.size();
+    num_fd_tmpl_entries = (int)s.fd_tmpl_particles.size();
+    fc_meta = s.fc_meta;
+    num_fc = (int)s.fc_meta.size();
+    num_fc_partners = (int)s.fc_partners.size();
+    num_fc_tmpl_entries = (int)s.fc_tmpl_particles.size();
 
     bool ok = true;
     ok = ok && alloc_buf((size_t)num_cvs, d_raw_values);
@@ -1143,6 +1876,37 @@ struct CVSetRuntime {
     ok = ok && alloc_buf((size_t)(3 * num_sw_centers), d_sw_centers);
     ok = ok && alloc_buf((size_t)(3 * num_sw_centers), d_sw_center_forces);
     ok = ok && alloc_buf((size_t)(3 * num_sw_particles), d_sw_forces);
+
+    ok = ok && upload_vec(s.ft_info, d_ft_info);
+    ok = ok && upload_vec(s.ft_atoms, d_ft_atoms);
+    ok = ok && upload_vec(s.ft_ref_w, d_ft_ref_w);
+    ok = ok && alloc_buf((size_t)(3 * num_ft_atoms), d_ft_scratch);
+    ok = ok && alloc_buf((size_t)(kFrameStateSize * num_ft), d_ft_state);
+
+    ok = ok && upload_vec(s.fd_info, d_fd_info);
+    ok = ok && upload_vec(s.fd_u, d_fd_u);
+    ok = ok && upload_vec(s.fd_point_atoms, d_fd_point_atoms);
+    ok = ok && upload_vec(s.fd_point_entry_cv, d_fd_point_entry_cv);
+    ok = ok && upload_vec(s.fd_point_weights, d_fd_point_weights);
+    ok = ok && alloc_buf((size_t)(3 * num_fd_point_entries), d_fd_point_forces);
+    ok = ok && upload_vec(s.fd_tmpl_particles, d_fd_tmpl_particles);
+    ok = ok && upload_vec(s.fd_tmpl_entry_cv, d_fd_tmpl_entry_cv);
+    ok = ok && alloc_buf((size_t)(3 * num_fd_tmpl_entries), d_fd_tmpl_forces);
+    ok = ok && upload_vec(s.fd_expr_ops, d_fd_expr_ops);
+    ok = ok && upload_vec(s.fd_expr_args, d_fd_expr_args);
+    ok = ok && upload_vec(s.fd_expr_consts, d_fd_expr_consts);
+
+    ok = ok && upload_vec(s.fc_info, d_fc_info);
+    ok = ok && upload_vec(s.fc_u, d_fc_u);
+    ok = ok && upload_vec(s.fc_switches, d_fc_switches);
+    ok = ok && upload_vec(s.fc_partners, d_fc_partners);
+    ok = ok && alloc_buf((size_t)(3 * num_fc), d_fc_origin_h);
+    ok = ok && alloc_buf((size_t)num_fc, d_fc_active_count);
+    ok = ok && alloc_buf((size_t)num_fc_partners, d_fc_active_atoms);
+    ok = ok && alloc_buf((size_t)(3 * num_fc_partners), d_fc_active_forces);
+    ok = ok && upload_vec(s.fc_tmpl_particles, d_fc_tmpl_particles);
+    ok = ok && upload_vec(s.fc_tmpl_entry_cv, d_fc_tmpl_entry_cv);
+    ok = ok && alloc_buf((size_t)(3 * num_fc_tmpl_entries), d_fc_tmpl_forces);
     if (!ok) err = "CUDA allocation failed in CVSetRuntime::init";
     return ok;
   }
@@ -1220,6 +1984,42 @@ struct CVSetRuntime {
         }
       }
     }
+    if (num_ft > 0) {
+      eval_frame_templates_kernel<<<num_ft, kBlockSize, 0, stream>>>(
+          pos, pos_lo, images, ctx->nonperiodic,
+          ctx->box[0], ctx->box[1], ctx->box[2],
+          ctx->box_tilt[0], ctx->box_tilt[1], ctx->box_tilt[2],
+          d_ft_info, d_ft_atoms, d_ft_ref_w, d_ft_scratch, d_ft_state);
+      if (num_fd > 0) {
+        eval_frame_dist_kernel<<<num_fd, kBlockSize, 0, stream>>>(
+            pos, pos_lo, images, ctx->nonperiodic,
+            ctx->box[0], ctx->box[1], ctx->box[2],
+            ctx->box_tilt[0], ctx->box_tilt[1], ctx->box_tilt[2],
+            d_ft_info, d_ft_ref_w, d_ft_state,
+            d_fd_info, d_fd_u, d_fd_point_atoms, d_fd_point_weights,
+            d_fd_expr_ops, d_fd_expr_args, d_fd_expr_consts,
+            d_raw_values, d_fd_point_forces, d_fd_tmpl_forces);
+      }
+      if (num_fc > 0) {
+        zero_frame_coord_kernel<<<1, num_fc, 0, stream>>>(
+            d_fc_info, num_fc, d_raw_values, d_fc_origin_h, d_fc_active_count);
+        for (int fc_idx = 0; fc_idx < num_fc; ++fc_idx) {
+          const auto& fc = fc_meta[fc_idx];
+          if (fc.num_partners > 0) {
+            const int blocks = std::min(64, (fc.num_partners + kFcBlockSize - 1) / kFcBlockSize);
+            eval_frame_coord_pairs_kernel<<<blocks, kFcBlockSize, 0, stream>>>(
+                pos, pos_lo, images, ctx->nonperiodic,
+                ctx->box[0], ctx->box[1], ctx->box[2],
+                ctx->box_tilt[0], ctx->box_tilt[1], ctx->box_tilt[2],
+                d_ft_state, d_fc_u, d_fc_switches, d_fc_partners,
+                fc_idx, fc.cv_idx, fc.tmpl_idx, fc.partner_start, fc.num_partners, fc.pbc,
+                d_raw_values, d_fc_origin_h, d_fc_active_count, d_fc_active_atoms, d_fc_active_forces);
+          }
+        }
+        eval_frame_coord_back_kernel<<<num_fc, kBlockSize, 0, stream>>>(
+            d_ft_info, d_ft_ref_w, d_ft_state, d_fc_info, d_fc_u, d_fc_origin_h, d_fc_tmpl_forces);
+      }
+    }
   }
 
   void scatter_forces(const acemd5_bias_context* ctx, cudaStream_t stream) const {
@@ -1242,6 +2042,30 @@ struct CVSetRuntime {
       scatter_atom_list_forces_kernel<<<blocks, kBlockSize, 0, stream>>>(
           d_sw_particles, d_sw_entry_cv, d_sw_forces, d_derivs, num_sw_particles, ctx->natoms, ctx->force_ext);
     }
+    if (num_fd_point_entries > 0) {
+      const int blocks = (num_fd_point_entries + kBlockSize - 1) / kBlockSize;
+      scatter_atom_list_forces_kernel<<<blocks, kBlockSize, 0, stream>>>(
+          d_fd_point_atoms, d_fd_point_entry_cv, d_fd_point_forces, d_derivs, num_fd_point_entries, ctx->natoms, ctx->force_ext);
+    }
+    if (num_fd_tmpl_entries > 0) {
+      const int blocks = (num_fd_tmpl_entries + kBlockSize - 1) / kBlockSize;
+      scatter_atom_list_forces_kernel<<<blocks, kBlockSize, 0, stream>>>(
+          d_fd_tmpl_particles, d_fd_tmpl_entry_cv, d_fd_tmpl_forces, d_derivs, num_fd_tmpl_entries, ctx->natoms, ctx->force_ext);
+    }
+    if (num_fc_tmpl_entries > 0) {
+      const int blocks = (num_fc_tmpl_entries + kBlockSize - 1) / kBlockSize;
+      scatter_atom_list_forces_kernel<<<blocks, kBlockSize, 0, stream>>>(
+          d_fc_tmpl_particles, d_fc_tmpl_entry_cv, d_fc_tmpl_forces, d_derivs, num_fc_tmpl_entries, ctx->natoms, ctx->force_ext);
+    }
+    for (int fc_idx = 0; fc_idx < num_fc; ++fc_idx) {
+      const auto& fc = fc_meta[fc_idx];
+      if (fc.num_partners > 0) {
+        const int blocks = std::min(16, (fc.num_partners + kBlockSize - 1) / kBlockSize);
+        scatter_fc_active_forces_kernel<<<blocks, kBlockSize, 0, stream>>>(
+            d_fc_active_count, d_fc_active_atoms, d_fc_active_forces, d_derivs,
+            fc_idx, fc.cv_idx, fc.partner_start, ctx->natoms, ctx->force_ext);
+      }
+    }
   }
 
   ~CVSetRuntime() {
@@ -1256,6 +2080,15 @@ struct CVSetRuntime {
     freep(d_sw_center_members); freep(d_sw_center_weights); freep(d_sw_member_center);
     freep(d_sw_switches); freep(d_sw_pairs); freep(d_sw_pair_switch); freep(d_sw_pair_terms);
     freep(d_sw_centers); freep(d_sw_center_forces); freep(d_sw_forces);
+    freep(d_ft_info); freep(d_ft_atoms); freep(d_ft_ref_w); freep(d_ft_scratch); freep(d_ft_state);
+    freep(d_fd_info); freep(d_fd_u); freep(d_fd_point_atoms); freep(d_fd_point_entry_cv);
+    freep(d_fd_point_weights); freep(d_fd_point_forces); freep(d_fd_tmpl_particles);
+    freep(d_fd_tmpl_entry_cv); freep(d_fd_tmpl_forces); freep(d_fd_expr_ops);
+    freep(d_fd_expr_args); freep(d_fd_expr_consts);
+    freep(d_fc_info); freep(d_fc_u); freep(d_fc_switches); freep(d_fc_partners);
+    freep(d_fc_origin_h); freep(d_fc_active_count); freep(d_fc_active_atoms);
+    freep(d_fc_active_forces); freep(d_fc_tmpl_particles); freep(d_fc_tmpl_entry_cv);
+    freep(d_fc_tmpl_forces);
   }
 };
 

@@ -14,9 +14,11 @@ import ctypes
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import tempfile
 import threading
+import traceback
 
 import cvpack
 import numpy as np
@@ -24,6 +26,7 @@ import openmm as mm
 from openmm import unit
 
 from .abf import _Grid, integrate_gradient
+from .expanded import MultiThermal, _plus_log1p_exp, _steps
 from .io import TableWriter, periodic_metadata
 from .replica_exchange import _uniform
 from .variables import Variable, positive_int, scalar
@@ -38,6 +41,17 @@ CV_RADIUS_OF_GYRATION = 4
 CV_CENTROID_DISTANCE = 5
 CV_PLUMED_RMSD = 7
 CV_SWITCHING_SUM = 8
+CV_FRAME_DISTANCE = 9
+CV_FRAME_COORDINATION = 10
+
+_EXPR_OP = {
+    "PUSH_X": 0, "PUSH_Y": 1, "PUSH_Z": 2, "PUSH_CONST": 3,
+    "ADD": 4, "SUB": 5, "MUL": 6, "DIV": 7, "POW": 8, "NEG": 9,
+    "SQRT": 10, "EXP": 11, "LOG": 12, "SIN": 13, "COS": 14, "TAN": 15,
+    "ASIN": 16, "ACOS": 17, "ATAN": 18, "SINH": 19, "COSH": 20, "TANH": 21,
+    "ABS": 22, "STEP": 23, "DELTA": 24, "MIN": 25, "MAX": 26, "ATAN2": 27,
+    "SELECT": 28, "ERF": 29, "ERFC": 30, "SQUARE": 31, "CUBE": 32,
+}
 
 _VERSE_CODE = {"B": 0, "U": 1, "L": 2}
 
@@ -96,6 +110,14 @@ def load():
         vp, ip, ci, ip, ci, ip, dp, ci, dp, ci, ip, ip, dp, dp, ci, ci, ci, ci,
     ]
     lib.plumm_acemd_cvset_add_switching_sum.restype = ci
+    lib.plumm_acemd_cvset_add_frame_distance.argtypes = [
+        vp, ip, dp, dp, ci, ci, dp, ip, dp, ci, ci, ci, ip, ip, ci, dp, ci,
+    ]
+    lib.plumm_acemd_cvset_add_frame_distance.restype = ci
+    lib.plumm_acemd_cvset_add_frame_coordination.argtypes = [
+        vp, ip, dp, dp, ci, ci, dp, ip, ci, dp, ci,
+    ]
+    lib.plumm_acemd_cvset_add_frame_coordination.restype = ci
 
     # OPES
     lib.plumm_acemd_opes_create_from_cvset.argtypes = [
@@ -243,6 +265,43 @@ def load():
     lib.plumm_acemd_eabf_get_colvar.restype = ci
     lib.plumm_acemd_eabf_clear_logs.argtypes = [vp]
 
+    # OPES_EXPANDED (ECV_MULTITHERMAL)
+    lib.plumm_acemd_expanded_create.argtypes = [
+        cd, cd, dp, ci, ci, ci, ci, i64, i64, i64, i64,
+    ]
+    lib.plumm_acemd_expanded_create.restype = vp
+    lib.plumm_acemd_expanded_destroy.argtypes = [vp]
+    lib.plumm_acemd_expanded_compute_fn.restype = vp
+    lib.plumm_acemd_expanded_step_fn.restype = vp
+    lib.plumm_acemd_expanded_step_period.argtypes = [vp]
+    lib.plumm_acemd_expanded_step_period.restype = i64
+    lib.plumm_acemd_expanded_hook_flags.restype = ctypes.c_uint
+    lib.plumm_acemd_expanded_energy_ptr.argtypes = [vp]
+    lib.plumm_acemd_expanded_energy_ptr.restype = vp
+    lib.plumm_acemd_expanded_set_parameters.argtypes = [vp, dp, dp, ci]
+    lib.plumm_acemd_expanded_set_parameters.restype = ci
+    lib.plumm_acemd_expanded_get_state.argtypes = [vp, ip, dp, dp, dp, i64p, ip, ip, dp]
+    lib.plumm_acemd_expanded_get_state.restype = ci
+    lib.plumm_acemd_expanded_set_state.argtypes = [vp, dp, ci, dp, ci, dp, ci, cd, i64, ci, ci, i64]
+    lib.plumm_acemd_expanded_set_state.restype = ci
+    lib.plumm_acemd_expanded_set_hold.argtypes = [vp, ci]
+    lib.plumm_acemd_expanded_set_hold.restype = ci
+    lib.plumm_acemd_expanded_has_held.argtypes = [vp]
+    lib.plumm_acemd_expanded_has_held.restype = ci
+    lib.plumm_acemd_expanded_release_hold.argtypes = [vp]
+    lib.plumm_acemd_expanded_release_hold.restype = ci
+    lib.plumm_acemd_expanded_colvar_count.argtypes = [vp]
+    lib.plumm_acemd_expanded_colvar_count.restype = ci
+    lib.plumm_acemd_expanded_get_colvar.argtypes = [vp, dp, ci]
+    lib.plumm_acemd_expanded_get_colvar.restype = ci
+    lib.plumm_acemd_expanded_deltafs_stride.argtypes = [vp]
+    lib.plumm_acemd_expanded_deltafs_stride.restype = ci
+    lib.plumm_acemd_expanded_deltafs_count.argtypes = [vp]
+    lib.plumm_acemd_expanded_deltafs_count.restype = ci
+    lib.plumm_acemd_expanded_get_deltafs.argtypes = [vp, dp, ci]
+    lib.plumm_acemd_expanded_get_deltafs.restype = ci
+    lib.plumm_acemd_expanded_clear_logs.argtypes = [vp]
+
     _LIB = lib
     return _LIB
 
@@ -270,8 +329,144 @@ def _i64p(arr):
     return a, (a.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)) if a.size else None)
 
 
+_EXPR_TOKEN_RE = re.compile(
+    r"\s*(?:(\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|([A-Za-z_]\w*)|(\*\*|[+\-*/^(),]))"
+)
+_EXPR_FUNCS = {
+    "sqrt": (1, "SQRT"), "exp": (1, "EXP"), "log": (1, "LOG"),
+    "sin": (1, "SIN"), "cos": (1, "COS"), "tan": (1, "TAN"),
+    "asin": (1, "ASIN"), "acos": (1, "ACOS"), "atan": (1, "ATAN"),
+    "sinh": (1, "SINH"), "cosh": (1, "COSH"), "tanh": (1, "TANH"),
+    "abs": (1, "ABS"), "step": (1, "STEP"), "delta": (1, "DELTA"),
+    "erf": (1, "ERF"), "erfc": (1, "ERFC"), "square": (1, "SQUARE"), "cube": (1, "CUBE"),
+    "min": (2, "MIN"), "max": (2, "MAX"), "atan2": (2, "ATAN2"),
+    "select": (3, "SELECT"),
+}
+_EXPR_CONSTS = {"pi": math.pi, "e": math.e}
+
+
+def _compile_frame_expression(expr):
+    """Compile a Lepton expression in (x, y, z) to FP64 dual-number GPU bytecode (ops, args, consts)."""
+    text = str(expr).strip()
+    tokens = []
+    pos = 0
+    while pos < len(text):
+        m = _EXPR_TOKEN_RE.match(text, pos)
+        if not m:
+            raise ValueError(f"Unexpected character in FrameDistance expression at {pos}: {text[pos:]!r}")
+        if m.group(1) is not None:
+            tokens.append(("NUM", float(m.group(0).strip())))
+        elif m.group(2) is not None:
+            tokens.append(("ID", m.group(2)))
+        else:
+            op = m.group(3)
+            tokens.append(("OP", "^" if op == "**" else op))
+        pos = m.end()
+    if not tokens:
+        raise ValueError("Empty FrameDistance expression")
+
+    ops, args, consts = [], [], []
+    idx = [0]
+    depth = [0]
+    max_depth = [0]
+
+    def emit(op_name, arg=0, delta=0):
+        ops.append(_EXPR_OP[op_name])
+        args.append(int(arg))
+        depth[0] += delta
+        if depth[0] > max_depth[0]:
+            max_depth[0] = depth[0]
+
+    def peek():
+        return tokens[idx[0]] if idx[0] < len(tokens) else (None, None)
+
+    def consume(expected=None):
+        tok = peek()
+        if expected is not None and tok != expected:
+            raise ValueError(f"Expected {expected}, got {tok} in FrameDistance expression {expr!r}")
+        idx[0] += 1
+        return tok
+
+    def parse_expr():
+        parse_term()
+        while peek()[0] == "OP" and peek()[1] in ("+", "-"):
+            op = consume()[1]
+            parse_term()
+            emit("ADD" if op == "+" else "SUB", 0, -1)
+
+    def parse_term():
+        parse_unary()
+        while peek()[0] == "OP" and peek()[1] in ("*", "/"):
+            op = consume()[1]
+            parse_unary()
+            emit("MUL" if op == "*" else "DIV", 0, -1)
+
+    def parse_unary():
+        if peek() == ("OP", "+"):
+            consume()
+            parse_unary()
+        elif peek() == ("OP", "-"):
+            consume()
+            parse_unary()
+            emit("NEG", 0, 0)
+        else:
+            parse_power()
+
+    def parse_power():
+        parse_primary()
+        if peek() == ("OP", "^"):
+            consume()
+            parse_unary()
+            emit("POW", 0, -1)
+
+    def parse_primary():
+        kind, val = peek()
+        if kind == "NUM":
+            consume()
+            consts.append(val)
+            emit("PUSH_CONST", len(consts) - 1, +1)
+        elif kind == "ID":
+            consume()
+            if peek() == ("OP", "("):
+                if val not in _EXPR_FUNCS:
+                    raise ValueError(f"Unsupported function {val!r} in FrameDistance expression {expr!r}")
+                n_args, op_name = _EXPR_FUNCS[val]
+                consume(("OP", "("))
+                for k in range(n_args):
+                    if k > 0:
+                        consume(("OP", ","))
+                    parse_expr()
+                consume(("OP", ")"))
+                emit(op_name, 0, 1 - n_args)
+            elif val == "x":
+                emit("PUSH_X", 0, +1)
+            elif val == "y":
+                emit("PUSH_Y", 0, +1)
+            elif val == "z":
+                emit("PUSH_Z", 0, +1)
+            elif val in _EXPR_CONSTS:
+                consts.append(_EXPR_CONSTS[val])
+                emit("PUSH_CONST", len(consts) - 1, +1)
+            else:
+                raise ValueError(f"Unsupported symbol {val!r} in FrameDistance expression {expr!r}")
+        elif (kind, val) == ("OP", "("):
+            consume()
+            parse_expr()
+            consume(("OP", ")"))
+        else:
+            raise ValueError(f"Unexpected token {peek()} in FrameDistance expression {expr!r}")
+
+    parse_expr()
+    if idx[0] != len(tokens):
+        raise ValueError(f"Trailing tokens {tokens[idx[0]:]} in FrameDistance expression {expr!r}")
+    if max_depth[0] > 32:
+        raise ValueError(f"FrameDistance expression exceeds GPU stack depth 32 (needed {max_depth[0]})")
+    return ops, args, consts
+
+
 def _build_cvset(lib, variables, system=None):
     """Build a native plumm_acemd_cvset_t for any supported plumm.Variable sequence."""
+    from .frame import FrameCoordination, FrameDistance
     from .rmsd import RMSD as PlumedRMSD
     from .switching import _SwitchingCV
 
@@ -375,6 +570,46 @@ def _build_cvset(lib, variables, system=None):
                     1 if spec["squared_distance"] else 0,
                     1 if spec["cmdist"] else 0,
                 )
+            elif isinstance(cv, FrameDistance):
+                spec = cv._native_spec()
+                particles = spec["atoms"]
+                n_tmpl = int(spec["frame_atoms"])
+                tmpl_atoms = particles[:n_tmpl]
+                pt_atoms = [particles[m] for m in spec["point_members"]]
+                ops, args, consts = _compile_frame_expression(spec["expression"])
+                ta_a, ta_p = _ip(tmpl_atoms)
+                tr_a, tr_p = _dp(np.asarray(spec["frame_reference"], dtype=np.float64).reshape(-1))
+                tw_a, tw_p = _dp(spec["frame_weights"])
+                og_a, og_p = _dp(spec["origin"])
+                pa_a, pa_p = _ip(pt_atoms)
+                pw_a, pw_p = _dp(spec["point_weights"])
+                op_a, op_p = _ip(ops)
+                ar_a, ar_p = _ip(args)
+                co_a, co_p = _dp(consts)
+                rc = lib.plumm_acemd_cvset_add_frame_distance(
+                    cvset, ta_p, tr_p, tw_p, len(ta_a), 1 if spec["frame_pbc"] else 0,
+                    og_p, pa_p, pw_p, len(pa_a),
+                    1 if spec["point_pbc"] else 0, 1 if spec["pbc"] else 0,
+                    op_p, ar_p, len(op_a), co_p, len(co_a),
+                )
+            elif isinstance(cv, FrameCoordination):
+                spec = cv._native_spec()
+                particles = spec["atoms"]
+                n_tmpl = int(spec["frame_atoms"])
+                tmpl_atoms = particles[:n_tmpl]
+                partner_atoms = [particles[m] for m in spec["partners"]]
+                sw = list(spec["switch"])
+                sw[4] = 0.0 if sw[4] is None else float(sw[4])
+                ta_a, ta_p = _ip(tmpl_atoms)
+                tr_a, tr_p = _dp(np.asarray(spec["frame_reference"], dtype=np.float64).reshape(-1))
+                tw_a, tw_p = _dp(spec["frame_weights"])
+                og_a, og_p = _dp(spec["origin"])
+                pr_a, pr_p = _ip(partner_atoms)
+                sw_a, sw_p = _dp(sw)
+                rc = lib.plumm_acemd_cvset_add_frame_coordination(
+                    cvset, ta_p, tr_p, tw_p, len(ta_a), 1 if spec["frame_pbc"] else 0,
+                    og_p, pr_p, len(pr_a), sw_p, 1 if spec["pbc"] else 0,
+                )
             else:
                 raise ValueError(f"{v.name}: CV type {type(cv).__name__} is not supported by the ACEMD backend")
             if rc < 0:
@@ -415,24 +650,15 @@ def _box_from_system(system, box=None, box_tilt=None):
 
 
 def run_acemd(system, positions, biases=(), *, box=None, box_tilt=None, steps=0, timestep=4.0,
-              temperature=300.0, damping=1.0, thermostat=True, minimize=0, stepzero=False,
-              precision="mixed", deterministic=False, trajectory_file="output.dcd",
-              trajectory_period=None, seed=None, device=None, acemd_output_dir=None):
+              temperature=300.0, damping=1.0, thermostat=True, barostat=None, barostat_pressure=None,
+              barostat_anisotropic=False, barostat_constratio=False, barostat_constxy=False,
+              minimize=0, stepzero=False, precision="mixed", deterministic=False,
+              trajectory_file="output.dcd", trajectory_period=None, seed=None, device=None,
+              acemd_output_dir=None):
     """Run an OpenMM System with zero or more GPU-resident PLUMM biases inside ACEMD 5."""
     from acemd_engine import Engine, run_settings, system_arrays
 
-    # Deduplicate biases while preserving order (extra_biases attached before OPES).
-    ordered = []
-    seen = set()
-    def _collect(b):
-        if id(b) in seen:
-            return
-        for eb in getattr(b, "_extra_biases", ()):
-            _collect(eb)
-        seen.add(id(b))
-        ordered.append(b)
-    for b in biases:
-        _collect(b)
+    ordered = _collect_biases_ordered(biases)
 
     rec = system_arrays(system)
     rec["positions"] = _positions_angstrom(positions)
@@ -440,6 +666,9 @@ def run_acemd(system, positions, biases=(), *, box=None, box_tilt=None, steps=0,
     temp = scalar(temperature, unit.kelvin)
     rec["temperature"] = temp
     tperiod = max(int(steps), 1) if trajectory_period is None else int(trajectory_period)
+    use_baro = (bool(rec.get("system_barostat", 0)) and bool(thermostat)) if barostat is None else bool(barostat)
+    baro_p = (float(rec.get("system_barostat_pressure", 1.0)) if barostat_pressure is None
+              else scalar(barostat_pressure, unit.bar))
     rec.update(run_settings({
         "run": int(steps),
         "minimize": int(minimize),
@@ -447,6 +676,11 @@ def run_acemd(system, positions, biases=(), *, box=None, box_tilt=None, steps=0,
         "thermostat": bool(thermostat),
         "thermostattemperature": float(temp),
         "thermostatdamping": float(damping),
+        "barostat": use_baro,
+        "barostatpressure": baro_p,
+        "barostatanisotropic": bool(barostat_anisotropic),
+        "barostatconstratio": bool(barostat_constratio),
+        "barostatconstxy": bool(barostat_constxy),
         "trajectoryfile": trajectory_file,
         "trajectoryperiod": tperiod,
         "stepzero": bool(stepzero),
@@ -1379,7 +1613,7 @@ class AcemdMovingRestraint(AcemdRestraint):
 
 
 class AcemdBiasStack:
-    """Stack multiple GPU-resident ACEMD biases (OPES, restraints, walls) on one simulation."""
+    """Stack multiple GPU-resident ACEMD biases (OPES, restraints, walls, OPESExpanded) on one simulation."""
 
     def __init__(self, biases):
         self.biases = tuple(biases)
@@ -1387,8 +1621,23 @@ class AcemdBiasStack:
             raise ValueError("AcemdBiasStack requires at least one bias")
 
     def attach(self, engine):
-        for b in self.biases:
+        for b in _collect_biases_ordered(self.biases):
             b.attach(engine)
+
+    def _set_hold(self, hold):
+        for b in self.biases:
+            if hasattr(b, "_set_hold"):
+                b._set_hold(hold)
+
+    def _has_held(self):
+        return any(hasattr(b, "_has_held") and b._has_held() for b in self.biases)
+
+    def _release_hold(self):
+        drop = False
+        for b in self.biases:
+            if hasattr(b, "_has_held") and b._has_held():
+                drop = bool(b._release_hold()) or drop
+        return drop
 
     def flush_outputs(self):
         return [b.flush_outputs() for b in self.biases]
@@ -1405,6 +1654,257 @@ class AcemdBiasStack:
 
     def __exit__(self, *args):
         self.close()
+
+
+class AcemdOPESExpanded:
+    """GPU-resident OPES_EXPANDED with ECV_MULTITHERMAL running inside ACEMD 5.
+
+    Evaluates V(U) = -kT log[(1/N) sum_k exp(-(beta_k - beta) U + DeltaF_k / kT)]
+    directly from ACEMD's device physical energy buffer and fuses the physical
+    force scaling factor (1 + dV/dU) into ACEMD's force summation kernel, leaving
+    other PLUMM biases unscaled and keeping all steps inside CUDA graphs.
+    """
+
+    def __init__(self, ecv, *, temperature=300, pace=500, observation_steps=100, print_stride=100,
+                 report_interval=None, output_dir=None, label="opesX", energy_name="ene",
+                 max_temperatures=100):
+        if not isinstance(ecv, MultiThermal):
+            raise TypeError("ecv must be a MultiThermal")
+        if not label.isidentifier() or not energy_name.isidentifier():
+            raise ValueError("label and energy_name must be identifiers")
+        self._h = None
+        self._lib = load()
+        self._writers = {}
+        self.ecv = ecv
+        self.temperature = scalar(temperature, unit.kelvin)
+        if self.temperature <= 0:
+            raise ValueError("temperature must be positive")
+        self.kT = self.temperature * unit.MOLAR_GAS_CONSTANT_R.value_in_unit(unit.kilojoule_per_mole / unit.kelvin)
+        self.pace = positive_int(pace, "pace")
+        self.observation_steps = positive_int(observation_steps, "observation_steps")
+        self.print_stride = positive_int(print_stride, "print_stride")
+        self.report_interval = positive_int(report_interval or pace, "report_interval")
+        self.label, self.energy_name = label, energy_name
+        self.output_dir = None if output_dir is None else Path(output_dir)
+
+        beta = 1.0 / self.kT
+        if ecv.temperatures is not None:
+            der = [(self.temperature / t - 1.0) / self.kT for t in ecv.temperatures]
+            automatic = False
+        else:
+            temp_min = self.temperature if ecv.temp_min is None else ecv.temp_min
+            temp_max = self.temperature if ecv.temp_max is None else ecv.temp_max
+            if temp_max < temp_min:
+                raise ValueError("temp_max must not be below temp_min")
+            ends = [(self.temperature / temp_min - 1.0) / self.kT, (self.temperature / temp_max - 1.0) / self.kT]
+            steps = ecv.temp_steps if ecv.temp_steps is not None else (1 if temp_min == temp_max else None)
+            automatic = steps is None
+            der = ends if automatic else _steps(*ends, steps, ecv.geometric, beta)
+        self.slots = positive_int(max_temperatures, "max_temperatures") if automatic else len(der)
+        if len(der) > self.slots:
+            raise ValueError("More temperatures than slots")
+
+        d_arr, d_ptr = _dp(der)
+        self._h = self._lib.plumm_acemd_expanded_create(
+            self.kT, self.temperature, d_ptr, len(d_arr),
+            1 if automatic else 0, 1 if ecv.geometric else 0, self.slots,
+            self.pace, self.observation_steps, self.print_stride, self.report_interval,
+        )
+        if not self._h:
+            self._raise()
+
+    def _raise(self):
+        msg = self._lib.plumm_acemd_last_error()
+        raise RuntimeError(msg.decode("utf-8", "replace") if msg else "PLUMM ACEMD OPESExpanded error")
+
+    def _energy_ptr(self):
+        return self._lib.plumm_acemd_expanded_energy_ptr(self._h)
+
+    def attach(self, engine):
+        if engine._lib.acemd5_bias_api_version() < 2:
+            raise RuntimeError("AcemdOPESExpanded requires acemd-engine bias API v2 (post-force scaling)")
+        engine.add_bias_hook(
+            self.label,
+            self._lib.plumm_acemd_expanded_compute_fn(),
+            self._lib.plumm_acemd_expanded_step_fn(),
+            self._lib.plumm_acemd_expanded_step_period(self._h),
+            self._h,
+            flags=self._lib.plumm_acemd_expanded_hook_flags(),
+        )
+
+    def state(self):
+        count = ctypes.c_int(0)
+        slopes = np.zeros(self.slots, dtype=np.float64)
+        delta_f = np.zeros(self.slots, dtype=np.float64)
+        rct = ctypes.c_double(0.0)
+        counter = ctypes.c_int64(0)
+        first = ctypes.c_int(0)
+        automatic = ctypes.c_int(0)
+        last = np.zeros(3, dtype=np.float64)
+        if self._lib.plumm_acemd_expanded_get_state(
+            self._h, ctypes.byref(count),
+            slopes.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            delta_f.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.byref(rct), ctypes.byref(counter), ctypes.byref(first), ctypes.byref(automatic),
+            last.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        ) != 0:
+            self._raise()
+        n = int(count.value)
+        s = slopes[:n].copy()
+        df = delta_f[:n].copy()
+        temps = [self.temperature / (d * self.kT + 1.0) for d in s] if n > 0 else None
+        return dict(
+            count=n,
+            slopes=s,
+            temperatures=temps,
+            delta_f_values=df,
+            rct=float(rct.value),
+            counter=int(counter.value),
+            first=bool(first.value),
+            automatic=bool(automatic.value),
+            energy_kJ=float(last[1]),
+            phys_energy_kJ=float(last[0]),
+            dV_dU=float(last[2]),
+        )
+
+    @property
+    def temperatures(self):
+        return self.state()["temperatures"]
+
+    @property
+    def delta_f_values(self):
+        return self.state()["delta_f_values"].tolist()
+
+    @property
+    def rct(self):
+        return self.state()["rct"]
+
+    @property
+    def counter(self):
+        return self.state()["counter"]
+
+    def set_parameters(self, temperatures, delta_f):
+        """Explicitly set temperatures (K) and DeltaF values (kJ/mol) on the device."""
+        temps = [scalar(t, unit.kelvin) for t in temperatures]
+        slopes = [(self.temperature / t - 1.0) / self.kT for t in temps]
+        df = [float(f) for f in delta_f]
+        if len(slopes) != len(df):
+            raise ValueError("temperatures and delta_f must have the same length")
+        sa, sp = _dp(slopes)
+        da, dp = _dp(df)
+        if self._lib.plumm_acemd_expanded_set_parameters(self._h, sp, dp, len(sa)) != 0:
+            self._raise()
+
+    def bias(self, energy):
+        """V(U) in kJ/mol with the current DeltaF (0 before initialization), matching PLUMED."""
+        st = self.state()
+        if st["count"] == 0:
+            return 0.0
+        diff = [-d * float(energy) + f / self.kT for d, f in zip(st["slopes"], st["delta_f_values"])]
+        top = max(diff)
+        total = sum(math.exp(x - top) for x in diff)
+        return -self.kT * (top + math.log(total / len(diff)))
+
+    def _set_hold(self, hold):
+        if self._lib.plumm_acemd_expanded_set_hold(self._h, 1 if hold else 0) != 0:
+            self._raise()
+
+    def _has_held(self):
+        return bool(self._lib.plumm_acemd_expanded_has_held(self._h))
+
+    def _release_hold(self):
+        rc = self._lib.plumm_acemd_expanded_release_hold(self._h)
+        if rc < 0:
+            self._raise()
+        return False  # fixed device buffers never invalidate CUDA graphs
+
+    def colvar_rows(self):
+        n = self._lib.plumm_acemd_expanded_colvar_count(self._h)
+        if n <= 0:
+            return np.zeros((0, 3), dtype=np.float64)
+        out = np.empty((n, 3), dtype=np.float64)
+        self._lib.plumm_acemd_expanded_get_colvar(
+            self._h, out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), n
+        )
+        return out
+
+    def deltafs_rows(self):
+        stride = self._lib.plumm_acemd_expanded_deltafs_stride(self._h)
+        n = self._lib.plumm_acemd_expanded_deltafs_count(self._h)
+        if stride <= 0 or n <= 0:
+            return np.zeros((0, max(stride, 0)), dtype=np.float64)
+        out = np.empty((n, stride), dtype=np.float64)
+        self._lib.plumm_acemd_expanded_get_deltafs(
+            self._h, out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), n
+        )
+        return out
+
+    def flush_outputs(self):
+        colvar = self.colvar_rows()
+        deltafs = self.deltafs_rows()
+        if self.output_dir is not None:
+            if "COLVAR" not in self._writers:
+                self._writers["COLVAR"] = TableWriter(
+                    self.output_dir / "COLVAR",
+                    ["time", self.energy_name, f"{self.label}.bias"],
+                    {},
+                )
+            for row in colvar:
+                self._writers["COLVAR"].write(row)
+            if len(deltafs) > 0:
+                temps = self.temperatures
+                if "DELTAFS" not in self._writers and temps:
+                    names = [f"DeltaF_{format(t, '.6g')}" for t in temps]
+                    self._writers["DELTAFS"] = TableWriter(
+                        self.output_dir / "DELTAFS",
+                        ["time", "rct", *names],
+                        {"print_stride": f" {self.print_stride}"},
+                    )
+                if "DELTAFS" in self._writers:
+                    for row in deltafs:
+                        self._writers["DELTAFS"].write(row)
+        self._lib.plumm_acemd_expanded_clear_logs(self._h)
+        return dict(colvar=colvar, deltafs=deltafs)
+
+    def run(self, system, positions, *, box=None, box_tilt=None, steps=0, timestep=4.0,
+            temperature=None, damping=1.0, thermostat=True, barostat=None, barostat_pressure=None,
+            minimize=0, stepzero=False, precision="mixed", deterministic=False,
+            trajectory_file="output.dcd", trajectory_period=None, seed=None, device=None,
+            acemd_output_dir=None):
+        temp = self.temperature if temperature is None else temperature
+        res = run_acemd(
+            system, positions, biases=[self], box=box, box_tilt=box_tilt, steps=steps,
+            timestep=timestep, temperature=temp, damping=damping, thermostat=thermostat,
+            barostat=barostat, barostat_pressure=barostat_pressure,
+            minimize=minimize, stepzero=stepzero, precision=precision, deterministic=deterministic,
+            trajectory_file=trajectory_file, trajectory_period=trajectory_period,
+            seed=seed, device=device, acemd_output_dir=acemd_output_dir,
+        )
+        return dict(
+            positions=res["positions"], velocities=res["velocities"], forces=res["forces"],
+            box=res["box"], tilt=res["tilt"], step=res["step"],
+            outputs=res["outputs"][0], state=res["states"][0],
+        )
+
+    def close(self):
+        for w in self._writers.values():
+            w.close()
+        self._writers.clear()
+        if self._h:
+            self._lib.plumm_acemd_expanded_destroy(self._h)
+            self._h = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 class AcemdExtendedABF:
@@ -1700,10 +2200,16 @@ class AcemdExtendedABF:
 
 
 def _collect_biases_ordered(biases):
-    """Collect biases with any _extra_biases placed before the OPES bias that reads them."""
+    """Collect biases (flattening AcemdBiasStack) with _extra_biases placed before the OPES bias that reads them."""
     ordered, seen = [], set()
 
     def _visit(b):
+        if b is None:
+            return
+        if isinstance(b, AcemdBiasStack):
+            for child in b.biases:
+                _visit(child)
+            return
         if id(b) in seen:
             return
         for eb in getattr(b, "_extra_biases", ()):
@@ -1723,6 +2229,8 @@ class AcemdSimulation:
 
     def __init__(self, system, positions, *, biases=(), box=None, box_tilt=None,
                  timestep=4.0, temperature=300.0, damping=1.0, thermostat=True,
+                 barostat=None, barostat_pressure=None, barostat_anisotropic=False,
+                 barostat_constratio=False, barostat_constxy=False,
                  precision="mixed", deterministic=False, trajectory_file="output.dcd",
                  trajectory_period=10**9, seed=None, device=None, acemd_output_dir=None):
         from acemd_engine import Engine, run_settings, system_arrays
@@ -1742,27 +2250,29 @@ class AcemdSimulation:
 
         records = system_arrays(system)
         records["positions"] = _positions_angstrom(positions)
-        if box is None:
-            box_diag, tilt = _box_from_system(system)
-        else:
-            box_diag = np.asarray(box, dtype=np.float64).reshape(3)
-            tilt = np.zeros(3, dtype=np.float64) if box_tilt is None else np.asarray(box_tilt, dtype=np.float64).reshape(3)
-        if box_diag is not None:
-            records["box"] = box_diag
-            records["box_tilt"] = tilt
+        box_diag, tilt = _box_from_system(system, box=box, box_tilt=box_tilt)
+        records["box"] = box_diag
+        records["box_tilt"] = tilt
         records["temperature"] = self.temperature
 
+        use_baro = (bool(records.get("system_barostat", 0)) and bool(thermostat)) if barostat is None else bool(barostat)
+        baro_p = (float(records.get("system_barostat_pressure", 1.0)) if barostat_pressure is None
+                  else scalar(barostat_pressure, unit.bar))
         settings = {
             "run": 0,
             "timestep": self.timestep,
             "thermostat": bool(thermostat),
             "thermostattemperature": self.temperature,
             "thermostatdamping": float(damping),
+            "barostat": use_baro,
+            "barostatpressure": baro_p,
+            "barostatanisotropic": bool(barostat_anisotropic),
+            "barostatconstratio": bool(barostat_constratio),
+            "barostatconstxy": bool(barostat_constxy),
             "trajectoryfile": trajectory_file,
             "trajectoryperiod": int(trajectory_period),
-            "deterministic": bool(deterministic),
         }
-        records.update(run_settings(settings, platform_kwargs={"precision": precision}))
+        records.update(run_settings(settings, platform_kwargs={"precision": precision, "deterministic": bool(deterministic)}))
         if seed is not None:
             records["seed"] = int(seed)
         records["output_dir"] = out_dir
@@ -2137,11 +2647,9 @@ class AcemdReplicaExchange:
             {},
         )
 
-    def _energy_at(self, sim, own_state, other_state):
+    def _energy_at(self, sim, other_state):
         sim.set_state(positions=other_state["positions"], box=other_state["box"], tilt=other_state["tilt"])
-        e = sim.potential_energy_kJ()
-        sim.set_state(positions=own_state["positions"], box=own_state["box"], tilt=own_state["tilt"])
-        return e
+        return sim.potential_energy_kJ()
 
     def _attempt_exchanges(self, step):
         self.attempt_count += 1
@@ -2158,11 +2666,12 @@ class AcemdReplicaExchange:
                 own_energies[idx] = self.simulations[idx].potential_energy_kJ()
 
         swaps = []
+        rejected = []
         for a, b in pairs:
             u_aa = own_energies[a]
             u_bb = own_energies[b]
-            u_ab = self._energy_at(self.simulations[a], states[a], states[b])
-            u_ba = self._energy_at(self.simulations[b], states[b], states[a])
+            u_ab = self._energy_at(self.simulations[a], states[b])
+            u_ba = self._energy_at(self.simulations[b], states[a])
             delta = self.beta * ((u_ab - u_aa) + (u_ba - u_bb))
             prob = 1.0 if delta <= 0.0 else (0.0 if delta > 100.0 else math.exp(-delta))
             accepted = (delta <= 0.0) or (_uniform(self.seed, attempt, a) < prob)
@@ -2170,6 +2679,8 @@ class AcemdReplicaExchange:
             if accepted:
                 self._accepted_per_pair[a] += 1
                 swaps.append((a, b))
+            else:
+                rejected.append((a, b))
             row = (time_ps, step, a, b, delta, prob, int(accepted))
             self._exchanges_log.append(row)
             if "EXCHANGES" in self._writers:
@@ -2182,18 +2693,22 @@ class AcemdReplicaExchange:
                     drop = bias._release_hold()
                     sim.recompute_forces(drop_graphs=drop)
 
-        # Perform accepted coordinate + velocity + box swaps.
+        # Accepted pairs already have partner positions/box loaded; finish velocity swap and refresh forces.
         for a, b in swaps:
             sa, sb = states[a], states[b]
-            self.simulations[a].set_state(
-                positions=sb["positions"], velocities=sb["velocities"], box=sb["box"], tilt=sb["tilt"],
-            )
-            self.simulations[b].set_state(
-                positions=sa["positions"], velocities=sa["velocities"], box=sa["box"], tilt=sa["tilt"],
-            )
+            self.simulations[a].set_state(velocities=sb["velocities"])
+            self.simulations[b].set_state(velocities=sa["velocities"])
             self.simulations[a].recompute_forces(drop_graphs=True)
             self.simulations[b].recompute_forces(drop_graphs=True)
             self.replica_index[a], self.replica_index[b] = self.replica_index[b], self.replica_index[a]
+
+        # Rejected pairs must restore their own positions/box and recompute forces.
+        for a, b in rejected:
+            sa, sb = states[a], states[b]
+            self.simulations[a].set_state(positions=sa["positions"], box=sa["box"], tilt=sa["tilt"])
+            self.simulations[b].set_state(positions=sb["positions"], box=sb["box"], tilt=sb["tilt"])
+            self.simulations[a].recompute_forces(drop_graphs=False)
+            self.simulations[b].recompute_forces(drop_graphs=False)
 
         if "REPLICA_INDEX" in self._writers:
             self._writers["REPLICA_INDEX"].write([time_ps, step, *self.replica_index])
@@ -2253,3 +2768,380 @@ class AcemdReplicaExchange:
 
     def __exit__(self, *args):
         self.close()
+
+
+class AcemdMPIReplicaExchange:
+    """Collective MPI Hamiltonian replica exchange (one AcemdSimulation per MPI rank).
+
+    Supports packing all replicas onto one GPU with CUDA MPS or distributing across
+    multiple GPUs. Pairwise coordinate/box exchanges use point-to-point ``sendrecv``,
+    with counter-based RNG and rank-0 ``EXCHANGES`` / ``REPLICA_INDEX`` outputs matching
+    ``AcemdReplicaExchange`` and ``plumm.mpi.MPIReplicaExchange``.
+    """
+
+    def __init__(self, simulation, bias=None, *, temperature, exchange_interval,
+                 seed=None, output_dir=None, bias_order="consistent", comm=None):
+        if comm is None:
+            from mpi4py import MPI
+            comm = MPI.COMM_WORLD
+        self.comm = comm
+        self.rank = comm.Get_rank()
+        self.size = comm.Get_size()
+        if self.size < 2:
+            raise ValueError("AcemdMPIReplicaExchange requires at least two MPI ranks")
+        if bias_order not in ("consistent", "plumed"):
+            raise ValueError("bias_order must be 'consistent' or 'plumed'")
+        self.simulation = simulation
+        self.bias = bias
+        self.temperature = scalar(temperature, unit.kelvin)
+        if self.temperature <= 0:
+            raise ValueError("temperature must be positive")
+        self.beta = 1.0 / (self.temperature * unit.MOLAR_GAS_CONSTANT_R.value_in_unit(unit.kilojoule_per_mole / unit.kelvin))
+        self.exchange_interval = positive_int(exchange_interval, "exchange_interval")
+        if seed is None:
+            seed = self.comm.bcast(secrets.randbits(63) if self.rank == 0 else None, root=0)
+        self.seed = int(seed)
+        self.output_dir = None if output_dir is None else Path(output_dir)
+        self.bias_order = bias_order
+        self.replica_index = list(range(self.size))
+        self.attempt_count = 0
+        self._attempts_per_pair = np.zeros(self.size - 1, dtype=np.int64)
+        self._accepted_per_pair = np.zeros(self.size - 1, dtype=np.int64)
+        self._writers = {}
+        self._exchanges_log = []
+        self._closed = False
+
+    def _open_outputs(self):
+        if self.rank != 0 or self.output_dir is None or self._writers:
+            return
+        self._writers["EXCHANGES"] = TableWriter(
+            self.output_dir / "EXCHANGES",
+            ["time", "step", "replica_a", "replica_b", "delta", "probability", "accepted"],
+            {},
+        )
+        self._writers["REPLICA_INDEX"] = TableWriter(
+            self.output_dir / "REPLICA_INDEX",
+            ["time", "step", *(f"r{i}" for i in range(self.size))],
+            {},
+        )
+
+    def _attempt_exchanges(self, step):
+        self.attempt_count += 1
+        attempt = self.attempt_count
+        time_ps = step * self.simulation.timestep * 1e-3
+        parity = attempt % 2
+        pairs = [(i - 1, i) for i in range(1, self.size) if i % 2 == parity]
+
+        partner = None
+        is_low = False
+        for a, b in pairs:
+            if self.rank == a:
+                partner, is_low = b, True
+                break
+            if self.rank == b:
+                partner, is_low = a, False
+                break
+
+        pair_result = None
+        accepted = False
+        own_state = None
+        other_state = None
+
+        if partner is not None:
+            own_state = self.simulation.state()
+            u_own = self.simulation.potential_energy_kJ()
+            other_state = self.comm.sendrecv(own_state, dest=partner, sendtag=10, source=partner, recvtag=10)
+            self.simulation.set_state(
+                positions=other_state["positions"], box=other_state["box"], tilt=other_state["tilt"],
+            )
+            u_cross = self.simulation.potential_energy_kJ()
+            du_self = u_cross - u_own
+            du_other = self.comm.sendrecv(du_self, dest=partner, sendtag=11, source=partner, recvtag=11)
+            a_idx = self.rank if is_low else partner
+            b_idx = partner if is_low else self.rank
+            delta = self.beta * (du_self + du_other)
+            prob = 1.0 if delta <= 0.0 else (0.0 if delta > 100.0 else math.exp(-delta))
+            accepted = (delta <= 0.0) or (_uniform(self.seed, attempt, a_idx) < prob)
+            if is_low:
+                pair_result = (a_idx, b_idx, delta, prob, int(accepted))
+
+        # Release held bias updates at each replica's own pre-exchange configuration.
+        if self.bias_order == "consistent":
+            if self.bias is not None and hasattr(self.bias, "_has_held") and self.bias._has_held():
+                drop = self.bias._release_hold()
+                self.simulation.recompute_forces(drop_graphs=drop)
+
+        if partner is not None:
+            if accepted:
+                self.simulation.set_state(velocities=other_state["velocities"])
+                self.simulation.recompute_forces(drop_graphs=True)
+            else:
+                self.simulation.set_state(
+                    positions=own_state["positions"], box=own_state["box"], tilt=own_state["tilt"],
+                )
+                self.simulation.recompute_forces(drop_graphs=False)
+
+        gathered = self.comm.allgather(pair_result)
+        for item in gathered:
+            if item is None:
+                continue
+            a_idx, b_idx, delta, prob, acc = item
+            self._attempts_per_pair[a_idx] += 1
+            if acc:
+                self._accepted_per_pair[a_idx] += 1
+                self.replica_index[a_idx], self.replica_index[b_idx] = (
+                    self.replica_index[b_idx], self.replica_index[a_idx]
+                )
+            row = (time_ps, step, a_idx, b_idx, delta, prob, acc)
+            if self.rank == 0:
+                self._exchanges_log.append(row)
+                if "EXCHANGES" in self._writers:
+                    self._writers["EXCHANGES"].write(row)
+        if self.rank == 0 and "REPLICA_INDEX" in self._writers:
+            self._writers["REPLICA_INDEX"].write([time_ps, step, *self.replica_index])
+
+    def step(self, steps):
+        """Collectively advance all MPI replicas by ``steps`` with HREX every ``exchange_interval``."""
+        steps = int(steps)
+        if steps < 0:
+            raise ValueError("steps must be nonnegative")
+        timesteps = self.comm.allgather(self.simulation.timestep)
+        if len(set(timesteps)) != 1:
+            raise ValueError("All MPI replicas must use the same timestep")
+        self._open_outputs()
+        cur_steps = self.comm.allgather(self.simulation.current_step)
+        if len(set(cur_steps)) != 1:
+            raise ValueError(f"All MPI replicas must be at the same step (got {cur_steps})")
+        current = cur_steps[0]
+        target = current + steps
+        iv = self.exchange_interval
+
+        while current < target:
+            next_ex = current + iv - (current % iv)
+            nxt = min(target, next_ex)
+            is_exchange = (nxt % iv == 0)
+            if is_exchange and self.bias_order == "consistent":
+                if self.bias is not None and hasattr(self.bias, "_set_hold"):
+                    self.bias._set_hold(True)
+            err = None
+            try:
+                self.simulation.step(nxt - current)
+            except BaseException:
+                err = traceback.format_exc()
+            finally:
+                if is_exchange and self.bias_order == "consistent":
+                    if self.bias is not None and hasattr(self.bias, "_set_hold"):
+                        self.bias._set_hold(False)
+            errors = self.comm.allgather(err)
+            if any(errors):
+                raise RuntimeError(f"AcemdMPIReplicaExchange propagation failed: {errors}")
+            current = nxt
+            if is_exchange:
+                self._attempt_exchanges(current)
+
+        self.simulation.flush_outputs()
+        self.comm.Barrier()
+
+    def acceptance_rates(self):
+        return np.where(self._attempts_per_pair > 0,
+                        self._accepted_per_pair / np.maximum(self._attempts_per_pair, 1), np.nan)
+
+    def close(self):
+        if self._closed:
+            return
+        for w in self._writers.values():
+            w.close()
+        self._writers.clear()
+        self.simulation.close()
+        if self.bias is not None:
+            self.bias.close()
+        self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
+def read_plumed_acemd(path, system, directory=None, *, temperature=None, grids=None,
+                      wall_bounds=None, report=None, biases=True):
+    """Translate a PLUMED input file into GPU-resident ACEMD 5 PLUMM biases.
+
+    Supports the same actions as ``plumm.plumed_input.read_plumed`` (GROUP, CENTER,
+    FIT_TO_TEMPLATE TYPE=OPTIMAL, FIXEDATOM, DISTANCE COMPONENTS, MATHEVAL, RMSD,
+    GYRATION, CONTACTMAP + COMBINE, COORDINATION, ENERGY, UPPER_WALLS, LOWER_WALLS,
+    ECV_MULTITHERMAL, OPES_EXPANDED, OPES_METAD_EXPLORE), returning a ``PlumedInput``
+    whose ``biases`` list contains ``acemd_combine_walls`` (if any walls are defined),
+    ``AcemdOPESExpanded``, and ``AcemdOPESExplore`` objects ready for ``AcemdSimulation``.
+    """
+    from .frame import FittedFrame, FrameCoordination, FrameDistance
+    from .plumed_input import (
+        PlumedInput, _check_grids_cover_walls, _OUTPUT_KEYWORDS, atom_list, plumed_actions, rational,
+    )
+    from .rmsd import RMSD
+    from .switching import Center, ContactMap, Coordination
+
+    path = Path(path)
+    if hasattr(system, "system"):
+        temperature = temperature if temperature is not None else system.temperature
+        system = system.system
+    directory = Path(directory) if directory is not None else None
+    grids, wall_bounds, report = grids or {}, wall_bounds or {}, report or {}
+    if biases and directory is None:
+        raise ValueError("directory is required to build biases")
+    if biases and temperature is None:
+        raise ValueError("temperature is required to build biases")
+
+    groups, fixed, distances, terms, cvs, ecvs, out, walls = {}, {}, {}, {}, {}, {}, [], {}
+    wall_terms, gridded = {}, set()
+    contacts, skipped = {}, []
+    frame, energy = None, None
+
+    def cv_of(label):
+        if label not in cvs:
+            if label not in terms:
+                raise ValueError(f"no collective variable {label!r} is defined before its use")
+            distance, expression = terms[label]
+            origin, point = distances[distance]
+            cvs[label] = FrameDistance(frame, origin, point, expression, name=label.replace(".", "_"))
+        return cvs[label]
+
+    for name, label, keywords, flags in plumed_actions(path):
+        if name in ("MOLINFO", "WHOLEMOLECULES", "PRINT"):
+            continue
+        if name == "GROUP":
+            groups[label] = atom_list(keywords["ATOMS"], groups)
+        elif name == "CENTER":
+            if set(keywords) != {"ATOMS"} or flags:
+                raise ValueError(f"{label}: only a geometric CENTER is supported")
+            groups[label] = Center(atom_list(keywords["ATOMS"], groups))
+        elif name == "FIT_TO_TEMPLATE":
+            if keywords.get("TYPE") != "OPTIMAL" or keywords.get("STRIDE", "1") != "1" or flags or frame:
+                raise ValueError("only one FIT_TO_TEMPLATE STRIDE=1 TYPE=OPTIMAL is supported")
+            frame = FittedFrame.from_pdb(path.parent / keywords["REFERENCE"])
+        elif name == "FIXEDATOM":
+            fixed[label] = [float(v) for v in keywords["AT"].split(",")]
+        elif name == "DISTANCE":
+            origin, point = keywords["ATOMS"].split(",")
+            if "COMPONENTS" not in flags or origin not in fixed or point not in groups:
+                raise ValueError(f"{label}: only DISTANCE COMPONENTS from a FIXEDATOM to an atom or a CENTER")
+            distances[label] = (fixed[origin], groups[point] if isinstance(groups[point], Center) else groups[point][0])
+            terms.update({f"{label}.{c}": (label, c) for c in "xyz"})
+        elif name == "MATHEVAL":
+            args = keywords["ARG"].split(",")
+            variables = keywords["VAR"].split(",")
+            if (keywords.get("PERIODIC") != "NO" or set(keywords) - {"ARG", "VAR", "FUNC", "PERIODIC"} or flags or
+                    len(args) != len(variables) or any(a not in terms for a in args) or
+                    len({terms[a][0] for a in args}) != 1):
+                raise ValueError(f"{label}: only MATHEVAL of the components of one DISTANCE is supported")
+            mapping = {v: f"({terms[a][1]})" for v, a in zip(variables, args)}
+            terms[label] = (terms[args[0]][0], re.sub(r"\b[A-Za-z_]\w*\b", lambda m: mapping.get(m[0], m[0]),
+                                                      keywords["FUNC"]))
+        elif name == "RMSD":
+            cvs[label] = RMSD.from_pdb(path.parent / keywords["REFERENCE"], type=keywords.get("TYPE", "SIMPLE").lower(),
+                                       squared="SQUARED" in flags, pbc="NOPBC" not in flags, name=label)
+        elif name == "GYRATION":
+            if keywords.get("TYPE", "RADIUS") != "RADIUS" or flags - {"NOPBC"}:
+                raise ValueError(f"{label}: only GYRATION TYPE=RADIUS without weights is supported")
+            cvs[label] = cvpack.RadiusOfGyration(atom_list(keywords["ATOMS"], groups), name=label)
+        elif name == "CONTACTMAP":
+            if flags - {"NOPBC"}:
+                raise ValueError(f"{label}: only CONTACTMAP components are supported (combine them with COMBINE)")
+            k = 1
+            while f"ATOMS{k}" in keywords:
+                if f"WEIGHT{k}" in keywords or f"REFERENCE{k}" in keywords:
+                    raise ValueError(f"{label}: WEIGHT and REFERENCE only with SUM")
+                contacts[f"{label}.contact-{k}"] = (atom_list(keywords[f"ATOMS{k}"], groups),
+                                                    rational(keywords.get(f"SWITCH{k}", keywords.get("SWITCH"))),
+                                                    "NOPBC" not in flags)
+                k += 1
+        elif name == "COMBINE":
+            args = keywords["ARG"].split(",")
+            coefficients = [float(c) for c in keywords.get("COEFFICIENTS", ",".join(["1"] * len(args))).split(",")]
+            if (any(a not in contacts for a in args) or keywords.get("PERIODIC") != "NO" or
+                    set(keywords) - {"ARG", "COEFFICIENTS", "PERIODIC"} or flags):
+                raise ValueError(f"{label}: only a linear COMBINE of CONTACTMAP components is supported")
+            pbc = {contacts[a][2] for a in args}
+            if len(pbc) != 1:
+                raise ValueError(f"{label}: contacts with and without NOPBC")
+            cvs[label] = ContactMap([contacts[a][0] for a in args], [contacts[a][1] for a in args],
+                                    weights=coefficients, pbc=pbc.pop(), name=label)
+        elif name == "ENERGY":
+            energy = label
+        elif name == "COORDINATION":
+            switch = rational(keywords["SWITCH"])
+            if "NLIST" in flags and (switch.d_max is None or switch.d_max >= float(keywords["NL_CUTOFF"])):
+                raise ValueError(f"{label}: NLIST without a D_MAX below NL_CUTOFF changes the CV")
+            group_b = atom_list(keywords["GROUPB"], groups) if "GROUPB" in keywords else None
+            if keywords["GROUPA"] in fixed:
+                cvs[label] = FrameCoordination(frame, fixed[keywords["GROUPA"]], group_b, switch=switch, name=label)
+            else:
+                cvs[label] = Coordination(atom_list(keywords["GROUPA"], groups), group_b, switch=switch,
+                                          pair="PAIR" in flags, pbc="NOPBC" not in flags, name=label)
+        elif name == "ANTIBETARMSD":
+            skipped.append(label)
+        elif name in ("UPPER_WALLS", "LOWER_WALLS"):
+            if set(keywords) - {"ARG", "AT", "KAPPA", "EXP", "OFFSET", "EPS"} or flags:
+                raise ValueError(f"{label}: unsupported {name}")
+            arg = keywords["ARG"]
+            if "," in arg:
+                raise ValueError(f"{label}: one ARG per {name} is supported; write one action per CV")
+            bounds = wall_bounds.get(arg, (-1e3, 1e3))
+            wall_cls = AcemdUpperWall if name == "UPPER_WALLS" else AcemdLowerWall
+            walls[label] = wall_cls(
+                Variable(cv_of(arg), None, *bounds, 11),
+                at=float(keywords["AT"]), kappa=float(keywords["KAPPA"]),
+                exp=float(keywords.get("EXP", 2)), offset=float(keywords.get("OFFSET", 0)),
+                eps=float(keywords.get("EPS", 1)), system=system, label=label,
+            )
+            wall_terms[label] = (name, arg, float(keywords["AT"]), float(keywords["KAPPA"]),
+                                 float(keywords.get("EXP", 2)), float(keywords.get("OFFSET", 0)),
+                                 float(keywords.get("EPS", 1)))
+        elif name == "ECV_MULTITHERMAL":
+            if keywords["ARG"] != energy or set(keywords) - {"ARG", "TEMP_MAX", "TEMP_MIN", "TEMP_STEPS"} or flags:
+                raise ValueError(f"{label}: unsupported ECV_MULTITHERMAL")
+            ecvs[label] = MultiThermal(float(keywords["TEMP_MAX"]),
+                                       float(keywords["TEMP_MIN"]) if "TEMP_MIN" in keywords else None,
+                                       temp_steps=int(keywords["TEMP_STEPS"]) if "TEMP_STEPS" in keywords else None)
+        elif name == "OPES_EXPANDED":
+            ecv = keywords["ARG"].removesuffix(".*")
+            if ecv not in ecvs or set(keywords) - {"ARG", "PACE", *_OUTPUT_KEYWORDS} or flags - {"CALC_WORK"}:
+                raise ValueError(f"{label}: unsupported OPES_EXPANDED")
+            if biases:
+                out.append(AcemdOPESExpanded(
+                    ecvs[ecv], temperature=temperature, pace=int(keywords["PACE"]),
+                    report_interval=report.get(label), output_dir=directory / label,
+                    label=label, energy_name=energy or "ene",
+                ))
+        elif name == "OPES_METAD_EXPLORE":
+            args = keywords["ARG"].split(",")
+            if keywords.get("SIGMA", "ADAPTIVE") == "ADAPTIVE":
+                raise ValueError(f"{label}: SIGMA=ADAPTIVE is not translated; give one SIGMA per ARG")
+            sigmas = [float(s) for s in keywords["SIGMA"].split(",")]
+            if (len(sigmas) != len(args) or set(keywords) - {"ARG", "SIGMA", "PACE", "BARRIER", *_OUTPUT_KEYWORDS}
+                    or flags - {"CALC_WORK"}):
+                raise ValueError(f"{label}: unsupported OPES_METAD_EXPLORE")
+            if biases:
+                missing = [a for a in args if a not in grids]
+                if missing:
+                    raise ValueError(f"{label}: grids needs (min, max, points) for {', '.join(missing)}")
+                variables = [Variable(cv_of(a), s, *grids[a]) for a, s in zip(args, sigmas)]
+                out.append(AcemdOPESExplore(
+                    variables, system=system, temperature=temperature, barrier=float(keywords["BARRIER"]),
+                    pace=int(keywords["PACE"]), report_interval=report.get(label, 10000),
+                    output_dir=directory / label, label=label,
+                ))
+                gridded.update(args)
+        else:
+            raise ValueError(f"{label or name}: unsupported PLUMED action {name}")
+
+    if gridded:
+        _check_grids_cover_walls(wall_terms, grids, gridded)
+    combined_walls = None
+    if walls:
+        combined_walls = acemd_combine_walls(list(walls.values()), system=system, label="walls")
+        for w in walls.values():
+            w.close()
+        out.insert(0, combined_walls)
+    return PlumedInput(cvs, out, {"walls": combined_walls} if combined_walls is not None else {}, skipped)

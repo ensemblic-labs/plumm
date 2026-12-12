@@ -16,6 +16,43 @@ extern "C" {
 #define PLUMM_ACEMD_CV_CENTROID_DISTANCE  5
 #define PLUMM_ACEMD_CV_PLUMED_RMSD        7
 #define PLUMM_ACEMD_CV_SWITCHING_SUM      8
+#define PLUMM_ACEMD_CV_FRAME_DISTANCE     9
+#define PLUMM_ACEMD_CV_FRAME_COORDINATION 10
+
+/* Bytecode opcodes for FrameDistance expressions in (x, y, z). */
+#define PLUMM_ACEMD_EXPR_PUSH_X      0
+#define PLUMM_ACEMD_EXPR_PUSH_Y      1
+#define PLUMM_ACEMD_EXPR_PUSH_Z      2
+#define PLUMM_ACEMD_EXPR_PUSH_CONST  3
+#define PLUMM_ACEMD_EXPR_ADD         4
+#define PLUMM_ACEMD_EXPR_SUB         5
+#define PLUMM_ACEMD_EXPR_MUL         6
+#define PLUMM_ACEMD_EXPR_DIV         7
+#define PLUMM_ACEMD_EXPR_POW         8
+#define PLUMM_ACEMD_EXPR_NEG         9
+#define PLUMM_ACEMD_EXPR_SQRT       10
+#define PLUMM_ACEMD_EXPR_EXP        11
+#define PLUMM_ACEMD_EXPR_LOG        12
+#define PLUMM_ACEMD_EXPR_SIN        13
+#define PLUMM_ACEMD_EXPR_COS        14
+#define PLUMM_ACEMD_EXPR_TAN        15
+#define PLUMM_ACEMD_EXPR_ASIN       16
+#define PLUMM_ACEMD_EXPR_ACOS       17
+#define PLUMM_ACEMD_EXPR_ATAN       18
+#define PLUMM_ACEMD_EXPR_SINH       19
+#define PLUMM_ACEMD_EXPR_COSH       20
+#define PLUMM_ACEMD_EXPR_TANH       21
+#define PLUMM_ACEMD_EXPR_ABS        22
+#define PLUMM_ACEMD_EXPR_STEP       23
+#define PLUMM_ACEMD_EXPR_DELTA      24
+#define PLUMM_ACEMD_EXPR_MIN        25
+#define PLUMM_ACEMD_EXPR_MAX        26
+#define PLUMM_ACEMD_EXPR_ATAN2      27
+#define PLUMM_ACEMD_EXPR_SELECT     28
+#define PLUMM_ACEMD_EXPR_ERF        29
+#define PLUMM_ACEMD_EXPR_ERFC       30
+#define PLUMM_ACEMD_EXPR_SQUARE     31
+#define PLUMM_ACEMD_EXPR_CUBE       32
 
 /* MovingRestraint verse codes. */
 #define PLUMM_ACEMD_VERSE_BOTH  0
@@ -27,6 +64,7 @@ typedef struct plumm_acemd_opes plumm_acemd_opes_t;
 typedef struct plumm_acemd_metad plumm_acemd_metad_t;
 typedef struct plumm_acemd_restraint plumm_acemd_restraint_t;
 typedef struct plumm_acemd_eabf plumm_acemd_eabf_t;
+typedef struct plumm_acemd_expanded plumm_acemd_expanded_t;
 
 const char* plumm_acemd_last_error(void);
 
@@ -72,6 +110,28 @@ int plumm_acemd_cvset_add_switching_sum(
     const int* pairs, const int* pair_switches,
     const double* pair_weights, const double* pair_references, int n_pairs,
     int pbc, int squared_distance, int cmdist);
+
+/* FrameDistance: expression of (x, y, z) = M^T * (point - origin_lab) in a FittedFrame.
+ * origin_nm: length 3 (nm in fitted frame).
+ * expr_ops, expr_args: length n_ops; expr_consts: length n_consts.
+ */
+int plumm_acemd_cvset_add_frame_distance(
+    plumm_acemd_cvset_t* cvset,
+    const int* tmpl_atoms, const double* tmpl_ref_nm, const double* tmpl_weights, int n_tmpl, int tmpl_pbc,
+    const double* origin_nm,
+    const int* point_atoms, const double* point_weights, int n_point, int point_pbc, int pbc,
+    const int* expr_ops, const int* expr_args, int n_ops,
+    const double* expr_consts, int n_consts);
+
+/* FrameCoordination: sum_j s(|x_j - origin_lab|) in a FittedFrame with a RationalSwitch.
+ * switch_raw: 5 doubles [r0, d0, nn, mm, dmax].
+ */
+int plumm_acemd_cvset_add_frame_coordination(
+    plumm_acemd_cvset_t* cvset,
+    const int* tmpl_atoms, const double* tmpl_ref_nm, const double* tmpl_weights, int n_tmpl, int tmpl_pbc,
+    const double* origin_nm,
+    const int* partner_atoms, int n_partners,
+    const double* switch_raw, int pbc);
 
 /* -------------------------------------------------------------------------
  * OPES (OPES_METAD and OPES_METAD_EXPLORE), with optional GPU adaptive-sigma
@@ -379,6 +439,68 @@ int plumm_acemd_eabf_colvar_stride(const plumm_acemd_eabf_t* bias);
 int plumm_acemd_eabf_colvar_count(const plumm_acemd_eabf_t* bias);
 int plumm_acemd_eabf_get_colvar(const plumm_acemd_eabf_t* bias, double* out, int max_rows);
 void plumm_acemd_eabf_clear_logs(plumm_acemd_eabf_t* bias);
+
+/* -------------------------------------------------------------------------
+ * OPES_EXPANDED with ECV_MULTITHERMAL on GPU (post-force physical energy
+ * evaluation and fused physical force scaling via ACEMD bias API v2).
+ * ------------------------------------------------------------------------- */
+plumm_acemd_expanded_t* plumm_acemd_expanded_create(
+    double kT,
+    double temperature,
+    const double* init_der,        /* length n_init_der: either 2 endpoints (automatic) or N slopes */
+    int n_init_der,
+    int automatic,                 /* 1: estimate temp_steps after observation_steps, 0: fixed */
+    int geometric,                 /* 1: geometric inverse-T spacing, 0: linear */
+    int max_slots,                 /* device slot capacity (>= N) */
+    int64_t pace,
+    int64_t observation_steps,
+    int64_t print_stride,
+    int64_t report_interval);
+
+void plumm_acemd_expanded_destroy(plumm_acemd_expanded_t* bias);
+void* plumm_acemd_expanded_compute_fn(void);
+void* plumm_acemd_expanded_step_fn(void);
+int64_t plumm_acemd_expanded_step_period(const plumm_acemd_expanded_t* bias);
+unsigned int plumm_acemd_expanded_hook_flags(void);
+const double* plumm_acemd_expanded_energy_ptr(const plumm_acemd_expanded_t* bias);
+
+int plumm_acemd_expanded_set_parameters(
+    plumm_acemd_expanded_t* bias,
+    const double* slopes,          /* beta_k - beta in 1/(kJ/mol), length count */
+    const double* delta_f,         /* DeltaF_k in kJ/mol, length count */
+    int count);
+
+int plumm_acemd_expanded_get_state(
+    const plumm_acemd_expanded_t* bias,
+    int* count_out,                /* number of active temperatures (0 before init) */
+    double* slopes_out,            /* capacity max_slots, optional */
+    double* delta_f_out,           /* capacity max_slots, optional */
+    double* rct_out,               /* optional */
+    int64_t* counter_out,          /* optional */
+    int* first_out,                /* optional */
+    int* automatic_out,            /* optional */
+    double* last_u_v_dv_out);      /* length 3 [U_kJ, V_kJ, dV/dU], optional */
+
+int plumm_acemd_expanded_set_state(
+    plumm_acemd_expanded_t* bias,
+    const double* slopes, int count,
+    const double* delta_f, int n_delta_f,
+    const double* observations, int n_obs,
+    double rct, int64_t counter, int first, int automatic, int64_t last_step);
+
+int plumm_acemd_expanded_set_hold(plumm_acemd_expanded_t* bias, int hold);
+int plumm_acemd_expanded_has_held(const plumm_acemd_expanded_t* bias);
+int plumm_acemd_expanded_release_hold(plumm_acemd_expanded_t* bias);
+
+/* COLVAR rows: 3 doubles [time, U_kJ, bias_kJ] */
+int plumm_acemd_expanded_colvar_count(const plumm_acemd_expanded_t* bias);
+int plumm_acemd_expanded_get_colvar(const plumm_acemd_expanded_t* bias, double* out, int max_rows);
+
+/* DELTAFS rows: (2 + count) doubles [time, rct, DeltaF_0, ..., DeltaF_{count-1}] */
+int plumm_acemd_expanded_deltafs_stride(const plumm_acemd_expanded_t* bias);
+int plumm_acemd_expanded_deltafs_count(const plumm_acemd_expanded_t* bias);
+int plumm_acemd_expanded_get_deltafs(const plumm_acemd_expanded_t* bias, double* out, int max_rows);
+void plumm_acemd_expanded_clear_logs(plumm_acemd_expanded_t* bias);
 
 #ifdef __cplusplus
 }

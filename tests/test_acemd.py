@@ -1323,6 +1323,31 @@ def test_mpi_replica_exchange_matches_in_process_hrex(tmp_path):
     assert not (no_traj / "1" / "trajectory.xtc").exists()
 
 
+def test_replica_exchange_plumed_bias_order_holds_until_after_own_energy(tmp_path):
+    """On a deposition step, bias_order='plumed' evaluates u_own before the hill and u_cross after it
+    (shifting delta upward by beta*V_hill(x_partner) >= 0 relative to 'consistent', never downward)."""
+    from plumm.acemd import AcemdMetadynamics, AcemdReplicaExchange, AcemdSimulation
+
+    deltas = {}
+    for order in ("consistent", "plumed"):
+        _, s0, p0, v0 = alanine()
+        _, s1, p1, v1 = alanine()
+        b0 = AcemdMetadynamics([v0[0]], temperature=300.0, height=4.0, pace=10, report_interval=10, grid=False)
+        b1 = AcemdMetadynamics([v1[0]], temperature=300.0, height=4.0, pace=10, report_interval=10, grid=False)
+        sims = [
+            AcemdSimulation(s0, p0, biases=[b0], timestep=1.0, temperature=300.0, seed=11, deterministic=True),
+            AcemdSimulation(s1, p1, biases=[b1], timestep=1.0, temperature=300.0, seed=22, deterministic=True),
+        ]
+        out = tmp_path / f"order_{order}"
+        with AcemdReplicaExchange(sims, [b0, b1], temperature=300.0, exchange_interval=10,
+                                  seed=7, output_dir=out, bias_order=order, trajectory_interval=0) as hrex:
+            hrex.step(10)
+            deltas[order] = hrex._exchanges_log[0][4]
+            assert b0.state()["hill_count"] == 1 and b1.state()["hill_count"] == 1
+    # At step 10 (first hill deposited), "plumed" adds the new hill only to partner cross-terms (>= 0).
+    assert deltas["plumed"] > deltas["consistent"] + 1e-4
+
+
 def test_mpi_replica_exchange_mpirun_subprocess(tmp_path):
     """Real 2-rank mpirun test for AcemdMPIReplicaExchange (skipped if host mpirun/mpi4py PMI disagrees)."""
     import shutil

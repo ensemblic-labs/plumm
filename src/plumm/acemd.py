@@ -2717,6 +2717,14 @@ class AcemdReplicaExchange:
                 states[idx] = self.simulations[idx].state()
                 own_energies[idx] = self.simulations[idx].potential_energy_kJ()
 
+        # In "plumed" order (PLUMED GREX), own energies are before this step's deposition
+        # and partner cross-energies are after it.
+        if self.bias_order == "plumed":
+            for sim, bias in zip(self.simulations, self.biases):
+                if bias is not None and hasattr(bias, "_has_held") and bias._has_held():
+                    drop = bias._release_hold()
+                    sim.recompute_forces(drop_graphs=drop)
+
         swaps = []
         rejected = []
         for a, b in pairs:
@@ -2738,7 +2746,7 @@ class AcemdReplicaExchange:
             if "EXCHANGES" in self._writers:
                 self._writers["EXCHANGES"].write(row)
 
-        # Release any held bias updates at each replica's OWN pre-exchange configuration.
+        # In "consistent" order, all four terms use the pre-deposition bias; release now at own pre-exchange CV.
         if self.bias_order == "consistent":
             for sim, bias in zip(self.simulations, self.biases):
                 if bias is not None and hasattr(bias, "_has_held") and bias._has_held():
@@ -2789,14 +2797,14 @@ class AcemdReplicaExchange:
                 next_tr = current + self.trajectory_interval - (current % self.trajectory_interval)
                 nxt = min(nxt, next_tr)
             is_exchange = (nxt % iv == 0)
-            if is_exchange and self.bias_order == "consistent":
+            if is_exchange:
                 for b in self.biases:
                     if b is not None and hasattr(b, "_set_hold"):
                         b._set_hold(True)
             try:
                 _advance_simulations(self.simulations, nxt - current, self.concurrent)
             finally:
-                if is_exchange and self.bias_order == "consistent":
+                if is_exchange:
                     for b in self.biases:
                         if b is not None and hasattr(b, "_set_hold"):
                             b._set_hold(False)
@@ -2940,10 +2948,20 @@ class AcemdMPIReplicaExchange:
         accepted = False
         own_state = None
         other_state = None
+        u_own = None
 
         if partner is not None:
             own_state = self.simulation.state()
             u_own = self.simulation.potential_energy_kJ()
+
+        # In "plumed" order (PLUMED GREX), own energy is before this step's deposition
+        # and partner cross-energy is after it.
+        if self.bias_order == "plumed":
+            if self.bias is not None and hasattr(self.bias, "_has_held") and self.bias._has_held():
+                drop = self.bias._release_hold()
+                self.simulation.recompute_forces(drop_graphs=drop)
+
+        if partner is not None:
             other_state = self.comm.sendrecv(own_state, dest=partner, sendtag=10, source=partner, recvtag=10)
             self.simulation.set_state(
                 positions=other_state["positions"], box=other_state["box"], tilt=other_state["tilt"],
@@ -2959,7 +2977,7 @@ class AcemdMPIReplicaExchange:
             if is_low:
                 pair_result = (a_idx, b_idx, delta, prob, int(accepted))
 
-        # Release held bias updates at each replica's own pre-exchange configuration.
+        # In "consistent" order, all four terms use the pre-deposition bias; release now at own pre-exchange CV.
         if self.bias_order == "consistent":
             if self.bias is not None and hasattr(self.bias, "_has_held") and self.bias._has_held():
                 drop = self.bias._release_hold()
@@ -3020,7 +3038,7 @@ class AcemdMPIReplicaExchange:
                 next_tr = current + self.trajectory_interval - (current % self.trajectory_interval)
                 nxt = min(nxt, next_tr)
             is_exchange = (nxt % iv == 0)
-            if is_exchange and self.bias_order == "consistent":
+            if is_exchange:
                 if self.bias is not None and hasattr(self.bias, "_set_hold"):
                     self.bias._set_hold(True)
             err = None
@@ -3029,7 +3047,7 @@ class AcemdMPIReplicaExchange:
             except BaseException:
                 err = traceback.format_exc()
             finally:
-                if is_exchange and self.bias_order == "consistent":
+                if is_exchange:
                     if self.bias is not None and hasattr(self.bias, "_set_hold"):
                         self.bias._set_hold(False)
             errors = self.comm.allgather(err)

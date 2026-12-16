@@ -309,13 +309,26 @@ Aggregate ns/day:
 - **`REPLICA_INDEX`** records, after each attempt, which configuration (by
   starting replica) is in each replica. This is GROMACS demux's
   `replica_index.xvg`.
+- **Per-replica trajectories (`{rank}/trajectory.xtc`).** When `output_dir` is
+  set, `ReplicaExchange` and `MPIReplicaExchange` write a GROMACS `.xtc`
+  trajectory for every replica in `output_dir/{rank}/trajectory.xtc` by
+  default, matching GROMACS + PLUMED `-hrex`. Frames are recorded at step 0 and
+  every `trajectory_interval` steps (default: `exchange_interval`) after any
+  exchange at that step, so every frame's timestamp and step align with the
+  post-swap permutation in `REPLICA_INDEX` for demultiplexing. Set
+  `trajectory_interval` to a larger multiple of `exchange_interval` for
+  coarser frames, or to `0`/`False` to disable trajectory output. When
+  `trajectory_interval` is omitted, replicas that already carry an OpenMM
+  `XTCReporter` or `DCDReporter` keep their own reporter without duplication.
+  In `MPIReplicaExchange`, every rank's `trajectory.xtc` is automatically
+  registered with `save_bundle` and rolled back on restore.
 - **Statistics.** `acceptance` and `mean_probability` give the per-pair
   accepted fraction and the mean acceptance probability (GROMACS's "average
   probabilities").
 - **Checkpoints.** `save_checkpoint(paths, path)` writes each replica's
   checkpoint (its bias's, or the Simulation's) and the exchange state.
-  `load_checkpoint` restores fresh replicas, checking the logs as the biases
-  do.
+  `load_checkpoint` restores fresh replicas, checking the logs and
+  `trajectory_interval` as the biases do.
 
 ## Limits
 

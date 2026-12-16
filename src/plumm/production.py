@@ -100,7 +100,8 @@ def _examine(doctor, directory):
 
 
 def run(build, directory, *, steps, checkpoint_interval, temperature, exchange_interval, seed,
-        bias_order="consistent", comm=None, check=True, accept=(), stop_after=None, overrun=0, log=print):
+        bias_order="consistent", trajectory_interval=None, comm=None, check=True, accept=(),
+        stop_after=None, overrun=0, log=print):
     """Run replica exchange in ``directory`` to ``steps`` steps per replica, or resume it to there.
 
     ``build(rank, append)`` returns this rank's (Simulation, bias): the same Systems, biases and settings at
@@ -126,9 +127,12 @@ def run(build, directory, *, steps, checkpoint_interval, temperature, exchange_i
         if isinstance(value, bool) or int(value) != value or value <= 0:
             raise ValueError(f"{name} must be a positive integer")
     base = Path(directory).resolve()
-    options = dict(temperature=temperature, exchange_interval=exchange_interval, seed=seed, bias_order=bias_order)
+    options = dict(temperature=temperature, exchange_interval=exchange_interval, seed=seed,
+                   bias_order=bias_order, trajectory_interval=trajectory_interval)
     settings = dict(replicas=size, temperature=float(temperature), exchange_interval=int(exchange_interval),
                     seed=int(seed), bias_order=bias_order)
+    if trajectory_interval is not None:
+        settings["trajectory_interval"] = 0 if trajectory_interval is False else int(trajectory_interval)
     accept = set(accept)
 
     def prepare():

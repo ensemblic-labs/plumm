@@ -1,7 +1,8 @@
-"""PLUMED text tables: FIELDS, SET metadata, and default %23.16lg numbers."""
+"""PLUMED text tables (FIELDS, SET metadata) and GROMACS XTC trajectory output."""
 
-from pathlib import Path
 import math
+import os
+from pathlib import Path
 
 import numpy as np
 
@@ -82,3 +83,64 @@ def read_table(path):
     if fields is None:
         raise ValueError("Missing PLUMED FIELDS header")
     return fields, constants, np.asarray(rows, dtype=float).reshape(-1, len(fields))
+
+
+class XTCWriter:
+    """Append-safe GROMACS XTC trajectory writer backed by OpenMM's native XTC library."""
+
+    def __init__(self, path, natoms=None, *, append=False):
+        from openmm.app.internal.xtc_utils import get_xtc_natoms
+
+        self.path = Path(path)
+        self._path_bytes = os.fsencode(self.path)
+        self.natoms = None if natoms is None else int(natoms)
+        if append:
+            if not self.path.is_file():
+                raise FileNotFoundError(self.path)
+            if self.path.stat().st_size > 0:
+                existing = int(get_xtc_natoms(self._path_bytes))
+                if self.natoms is not None and existing != self.natoms:
+                    raise ValueError(f"XTC atom count mismatch: {existing} in {self.path}, expected {self.natoms}")
+                self.natoms = existing
+        else:
+            if self.path.exists():
+                raise FileExistsError(self.path)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("xb"):
+                pass
+
+    def write(self, positions_nm, box_nm, time_ps, step):
+        from openmm.app.internal.xtc_utils import xtc_write_frame
+
+        coords = np.ascontiguousarray(positions_nm, dtype=np.float32)
+        if coords.ndim != 2 or coords.shape[1] != 3:
+            raise ValueError("positions_nm must have shape (N, 3)")
+        if self.natoms is not None and coords.shape[0] != self.natoms:
+            raise ValueError(f"Expected {self.natoms} atoms, got {coords.shape[0]}")
+        self.natoms = coords.shape[0]
+        if not np.all(np.isfinite(coords)):
+            raise ValueError("Non-finite particle positions cannot be written to XTC")
+        if np.any(np.abs(coords * np.float32(1000.0)) > np.float32(2**31 - 1)):
+            raise ValueError("Particle position is too large for XTC format")
+        if box_nm is None:
+            box = np.zeros((3, 3), dtype=np.float32)
+        else:
+            box = np.ascontiguousarray(box_nm, dtype=np.float32).reshape(3, 3)
+            if not np.all(np.isfinite(box)):
+                raise ValueError("Non-finite periodic box vectors cannot be written to XTC")
+        xtc_write_frame(
+            self._path_bytes,
+            coords,
+            box,
+            np.float32(time_ps),
+            np.int32(int(step) & 0x7FFFFFFF),
+        )
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()

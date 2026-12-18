@@ -11,9 +11,13 @@ internal units (Å, kcal/mol, AKMA) are performed inside the CUDA kernels.
 
 ## Build
 
-Build `acemd-engine` (`libacemd5.so`) with the bias-hook C API (`acemd5_bias_api_version() == 2`) and put its `python/`
-directory on `PYTHONPATH`. Then compile `native/acemd/` against the CUDA toolkit and install `libplumm_acemd.so` into
-`src/plumm/_acemd/`:
+ACEMD 5 support is optional and does not affect standard OpenMM installs (`pip install --no-build-isolation -e .` does
+not build `native/acemd/`).
+
+Build `acemd-engine` (`libacemd5.so`) with bias-hook C API v2 (`acemd5_bias_api_version() == 2`, from
+[ensemblic-labs/acemd-engine](https://github.com/ensemblic-labs/acemd-engine), branch `feat/plumm-bias-hook`) and put
+its `python/` directory on `PYTHONPATH`. Then compile `native/acemd/` against the CUDA toolkit and install
+`libplumm_acemd.so` into `src/plumm/_acemd/`:
 
 ```bash
 cmake -S native/acemd -B native/acemd/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89
@@ -86,8 +90,9 @@ Biases and sampling schemes in `plumm.acemd`:
   instances (in-process or one replica per MPI rank via pairwise `sendrecv`, supporting CUDA MPS on a single GPU or
   multi-GPU execution) with optional per-replica PLUMM biases or `AcemdBiasStack`, `bias_order="consistent"` and
   `bias_order="plumed"`, counter-based RNG, `EXCHANGES` / `REPLICA_INDEX` logs, and default per-replica
-  `{rank}/trajectory.xtc` output (controlled by `trajectory_interval`, defaulting to `exchange_interval`; `0` or
-  `False` disables it; skipped automatically for replicas that already configure native ACEMD trajectory output).
+  `{rank}/trajectory.xtc` output (controlled by `trajectory_interval`, defaulting to `exchange_interval`; any positive
+  integer is accepted, with multiples of `exchange_interval` aligning every frame with `REPLICA_INDEX`; `0` or `False`
+  disables it; skipped automatically for replicas that already configure native ACEMD trajectory output).
 
 ## Usage
 

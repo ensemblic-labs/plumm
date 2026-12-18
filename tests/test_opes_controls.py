@@ -10,7 +10,7 @@ from plumm.io import read_table
 from plumm.cli import main
 from plumm.systems import oscillator
 from plumm.profiling import WallProfiler
-from conftest import make_simulation
+from conftest import make_simulation, require_native
 from test_opes import distance
 from test_biases import pair
 
@@ -25,6 +25,7 @@ def adaptive_setup(path, platform, bias_class):
 
 @pytest.mark.parametrize("bias_class", [OPES, OPESExplore])
 def test_adaptive_reads_energy_only_at_deposit_or_report(tmp_path, platform_name, bias_class):
+    require_native()
     _, system, positions, variables = oscillator()
     bias = bias_class(system, variables, pace=4, report_interval=3,
                       sigma_mode="adaptive", adaptive_sigma_stride=8,
@@ -44,6 +45,7 @@ def test_adaptive_reads_energy_only_at_deposit_or_report(tmp_path, platform_name
 
 @pytest.mark.parametrize("bias_class", [OPES, OPESExplore])
 def test_skipping_energy_reads_preserves_adaptive_trajectory(tmp_path, platform_name, bias_class):
+    require_native()
     results = []
     for redundant_reads in (False, True):
         path = tmp_path/("original_schedule" if redundant_reads else "reduced_schedule")
@@ -67,6 +69,7 @@ def test_skipping_energy_reads_preserves_adaptive_trajectory(tmp_path, platform_
 @pytest.mark.parametrize("bias_class", [OPES, OPESExplore])
 @pytest.mark.parametrize("checkpoint_step", [13, 37])
 def test_adaptive_checkpoint_and_freeze(tmp_path, platform_name, bias_class, checkpoint_step):
+    require_native()
     sim, bias = adaptive_setup(tmp_path/"original", platform_name, bias_class)
     bias.step(sim, checkpoint_step)
     if checkpoint_step == 13:
@@ -107,6 +110,7 @@ def test_adaptive_checkpoint_and_freeze(tmp_path, platform_name, bias_class, che
 
 @pytest.mark.parametrize("bias_class", [OPES, OPESExplore])
 def test_update_window_and_exclusion(tmp_path, bias_class):
+    require_native()
     system = pair(mass=0)
     bias = bias_class(system, [distance()], pace=3, report_interval=2, update_from=.0025,
                       update_until=.0105, excluded_regions=[[ (.4, .6) ]], output_dir=tmp_path)
@@ -155,6 +159,7 @@ def test_steps_before_update_from_integrate_in_chunks(tmp_path, sigma_mode):
 
 
 def test_extra_bias_applied_energy_and_logging(tmp_path, platform_name):
+    require_native()
     system = pair(mass=0)
     v = distance()
     restraint = HarmonicRestraint(system, v, .5, 30)
@@ -172,6 +177,7 @@ def test_extra_bias_applied_energy_and_logging(tmp_path, platform_name):
 
 
 def test_controls_validation():
+    require_native()
     for kwargs in ({"sigma_mode": "bad"}, {"adaptive_sigma_stride": 10},
                    {"sigma_mode": "adaptive", "bias_factor": float("inf")},
                    {"sigma_mode": "adaptive", "adaptive_sigma_stride": 2},
@@ -195,6 +201,7 @@ def test_controls_validation():
 
 
 def test_extra_bias_groups_cannot_be_changed_or_excluded():
+    require_native()
     system = pair(mass=0)
     restraint = HarmonicRestraint(system, distance(), .5, 30)
     bias = OPES(system, [distance()], extra_biases=[restraint])
@@ -205,6 +212,7 @@ def test_extra_bias_groups_cannot_be_changed_or_excluded():
 
 
 def test_cli_adaptive_freeze_persists_and_unfreeze(tmp_path):
+    require_native()
     args = ["run", "--method", "opes", "--platform", "Reference", "--steps", "40", "--pace", "10",
             "--report-interval", "10", "--adaptive-sigma", "--adaptive-sigma-stride", "20",
             "--sigma-min", ".01", "--output", str(tmp_path)]

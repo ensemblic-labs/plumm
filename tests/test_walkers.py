@@ -57,6 +57,8 @@ def positions(sim):
 
 @pytest.mark.parametrize("bias_class", [OPES, OPESExplore, Metadynamics])
 def test_one_walker_group_is_the_plain_bias(tmp_path, bias_class):
+    if bias_class is not Metadynamics:
+        require_native()
     (plain,), (sim,) = walkers(bias_class, 1, tmp_path/"plain")
     plain.step(sim, 300)
     plain.close()
@@ -71,6 +73,8 @@ def test_one_walker_group_is_the_plain_bias(tmp_path, bias_class):
 
 @pytest.mark.parametrize("bias_class", [OPES, OPESExplore, Metadynamics])
 def test_walkers_share_one_bias(tmp_path, bias_class):
+    if bias_class is not Metadynamics:
+        require_native()
     biases, simulations = walkers(bias_class, 3, tmp_path)
     with MultipleWalkers(biases) as group:
         group.step(simulations, 300)
@@ -91,6 +95,8 @@ def test_walkers_share_one_bias(tmp_path, bias_class):
 
 @pytest.mark.parametrize("bias_class", [OPES, Metadynamics])
 def test_chunked_steps_and_checkpoints(tmp_path, bias_class, platform_name):
+    if bias_class is not Metadynamics:
+        require_native()
     # The Reference platform's random numbers are one stream shared by all Contexts: how walkers' steps
     # interleave changes what each draws, so stochastic walkers there are not chunk-invariant.
     setup = dict(platform_name=platform_name, stochastic=platform_name != "Reference")
@@ -128,6 +134,7 @@ def test_chunked_steps_and_checkpoints(tmp_path, bias_class, platform_name):
 
 
 def test_failing_walker_stops_the_others():
+    require_native()
     biases, simulations = walkers(OPES, 3)
     # Walker 1 starts beyond the grid (1.5 nm): it fails at its first observation, the others at their first
     # deposition, where they would wait for it.
@@ -141,6 +148,7 @@ def test_failing_walker_stops_the_others():
 
 def test_excluded_walker_contributes_no_kernel():
     """OPES excluded regions: a walker inside one takes part in the exchange without a kernel."""
+    require_native()
     biases, simulations = walkers(OPES, 2, excluded_regions=[[(.2, .27)]])
     # Zero masses keep walker 0 (r = 0.25) inside the excluded region and walker 1 (r = 0.3) outside it.
     for system in [b._system for b in biases]:
@@ -155,6 +163,7 @@ def test_excluded_walker_contributes_no_kernel():
 
 
 def test_walkers_sharing_a_device_take_turns(platform_name):
+    require_native()
     biases, simulations = walkers(OPES, 3, platform_name=platform_name)
     # Reference: one shared random number stream; CUDA: Contexts on one GPU do not run concurrently.
     assert MultipleWalkers(biases)._rings(simulations) == [[0, 1, 2]]
@@ -166,6 +175,7 @@ def test_walkers_sharing_a_device_take_turns(platform_name):
 
 
 def test_validation(tmp_path):
+    require_native()
     biases, simulations = walkers(OPES, 2)
     with pytest.raises(ValueError, match="configuration"):
         MultipleWalkers([biases[0], walkers(OPES, 1, barrier=9)[0][0]])

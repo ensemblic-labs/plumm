@@ -11,7 +11,7 @@ from plumm import OPES, OPESExplore, Variable
 from plumm.io import read_table
 from plumm.runtime import simulation_factory
 from plumm.systems import oscillator
-from conftest import make_simulation
+from conftest import make_simulation, require_native
 from test_biases import pair, state
 
 
@@ -26,6 +26,7 @@ def setup(output=None, platform="Reference", bias_class=OPES, **kwargs):
 
 
 def test_opes_default_conventions_and_validation():
+    require_native()
     opes = OPES(pair(), [distance()], barrier=40)
     assert opes.bias_factor == pytest.approx(40/opes.kT)
     assert opes.grid.min() == pytest.approx(-40)
@@ -61,6 +62,7 @@ def test_opes_force_and_offset(platform_name, bias_class):
 
 @pytest.mark.parametrize("bias_class", [OPES, OPESExplore])
 def test_opes_schedule_and_outputs(tmp_path, platform_name, bias_class):
+    require_native()
     system = pair(mass=0)
     with bias_class(system, [distance()], pace=4, report_interval=3, output_dir=tmp_path,
               adaptive_sigma=False, basins=[[(.1, .2)], [(.6, .7)]]) as bias:
@@ -127,6 +129,7 @@ def test_opes_periodic_merging(platform_name, bias_class):
 
 @pytest.mark.parametrize("bias_class", [OPES, OPESExplore])
 def test_opes_stochastic_checkpoint(tmp_path, platform_name, bias_class):
+    require_native()
     sim, bias = setup(tmp_path/"original", platform_name, bias_class=bias_class)
     bias.step(sim, 53)
     bias.save_checkpoint(sim, tmp_path/"restart.zip")
@@ -153,6 +156,7 @@ def test_opes_stochastic_checkpoint(tmp_path, platform_name, bias_class):
 
 
 def test_opes_checkpoint_rejects_parameter_changes(tmp_path):
+    require_native()
     sim, bias = setup(tmp_path/"logs")
     bias.step(sim, 10)
     bias.save_checkpoint(sim, tmp_path/"restart.zip")
@@ -164,6 +168,7 @@ def test_opes_checkpoint_rejects_parameter_changes(tmp_path):
 
 @pytest.mark.parametrize("bias_class", [OPES, OPESExplore])
 def test_opes_initial_checkpoint_without_outputs(tmp_path, bias_class):
+    require_native()
     sim, bias = setup(bias_class=bias_class)
     bias.step(sim, 0)
     bias.save_checkpoint(sim, tmp_path/"initial.zip")
@@ -227,6 +232,7 @@ def test_opes_fes_and_sigma_floor(tmp_path, bias_class):
 
 @pytest.mark.parametrize("bias_class", [OPES, OPESExplore])
 def test_opes_alanine(tmp_path, platform_name, bias_class):
+    require_native()
     sim, bias, _ = simulation_factory("alanine", "opes-explore" if bias_class is OPESExplore else "opes", platform_name, output_dir=tmp_path,
                                      pace=100, report_interval=100)
     with bias:

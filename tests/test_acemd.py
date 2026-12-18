@@ -952,6 +952,14 @@ def test_replica_exchange_hrex_with_restraints_and_opes(bias_order, tmp_path):
     assert ri_fields == ["time", "step", "r0", "r1", "r2"]
     assert len(ex_data) == 6
     assert len(ri_data) == 6
+    from openmm.app.internal.xtc_utils import read_xtc
+    for rank in range(3):
+        traj = out_dir / str(rank) / "trajectory.xtc"
+        assert traj.is_file()
+        coords, _, times, steps = read_xtc(os.fsencode(traj))
+        assert coords.shape == (22, 3, 7)
+        np.testing.assert_array_equal(steps, np.arange(0, 700, 100, dtype=np.int32))
+        np.testing.assert_allclose(times, steps * 0.002, atol=1e-4)
 
 
 _SOLVATED_CACHE = None
@@ -1289,6 +1297,30 @@ def test_mpi_replica_exchange_matches_in_process_hrex(tmp_path):
     _, _, ri_ref = read_table(ref_out / "REPLICA_INDEX")
     assert np.allclose(ex_data, ex_ref, rtol=1e-5, atol=1e-5)
     assert np.array_equal(ri_data, ri_ref)
+    from openmm.app.internal.xtc_utils import read_xtc
+    for rank in range(2):
+        mpi_traj = mpi_out / str(rank) / "trajectory.xtc"
+        ref_traj = ref_out / str(rank) / "trajectory.xtc"
+        assert mpi_traj.is_file() and ref_traj.is_file()
+        c_mpi, _, t_mpi, s_mpi = read_xtc(os.fsencode(mpi_traj))
+        c_ref, _, t_ref, s_ref = read_xtc(os.fsencode(ref_traj))
+        np.testing.assert_array_equal(s_mpi, [0, 50, 100, 150, 200])
+        np.testing.assert_array_equal(s_mpi, s_ref)
+        np.testing.assert_allclose(t_mpi, t_ref, atol=1e-5)
+        np.testing.assert_allclose(c_mpi, c_ref, atol=5e-3)
+
+    # Disabling trajectories via trajectory_interval=0 writes no trajectory.xtc files.
+    _, s0, p0, _ = alanine()
+    _, s1, p1, _ = alanine()
+    no_traj = tmp_path / "no_traj"
+    with AcemdReplicaExchange(
+        [AcemdSimulation(s0, p0, timestep=2.0, temperature=300.0, seed=1),
+         AcemdSimulation(s1, p1, timestep=2.0, temperature=300.0, seed=2)],
+        temperature=300.0, exchange_interval=50, seed=7, output_dir=no_traj, trajectory_interval=0,
+    ) as hrex:
+        hrex.step(100)
+    assert not (no_traj / "0" / "trajectory.xtc").exists()
+    assert not (no_traj / "1" / "trajectory.xtc").exists()
 
 
 def test_mpi_replica_exchange_mpirun_subprocess(tmp_path):

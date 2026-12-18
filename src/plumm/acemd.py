@@ -27,8 +27,8 @@ from openmm import unit
 
 from .abf import _Grid, integrate_gradient
 from .expanded import MultiThermal, _plus_log1p_exp, _steps
-from .io import TableWriter, periodic_metadata
-from .replica_exchange import _uniform
+from .io import TableWriter, XTCWriter, periodic_metadata
+from .replica_exchange import _resolve_trajectory_interval, _uniform
 from .variables import Variable, positive_int, scalar
 
 KCAL_TO_KJ = 4.184
@@ -2240,6 +2240,7 @@ class AcemdSimulation:
         self.temperature = scalar(temperature, unit.kelvin)
         self.device = -1 if device is None else int(device)
         self.biases = tuple(_collect_biases_ordered(biases))
+        self._has_native_trajectory = (acemd_output_dir is not None and int(trajectory_period) < 10**9)
         self._tmpdir = None
         if acemd_output_dir is None:
             self._tmpdir = tempfile.TemporaryDirectory(prefix="plumm_acemd_sim_")
@@ -2595,16 +2596,36 @@ class AcemdMultipleWalkers:
         self.close()
 
 
+def _acemd_state_to_nm(sim, state):
+    """Convert ACEMD state positions (A) and box/tilt (A) to nm for XTC output."""
+    positions_nm = np.asarray(state["positions"], dtype=np.float32) * np.float32(0.1)
+    if sim.system.usesPeriodicBoundaryConditions():
+        box = state["box"]
+        tilt = state["tilt"]
+        box_nm = np.array(
+            [
+                [box[0], 0.0, 0.0],
+                [tilt[0], box[1], 0.0],
+                [tilt[1], tilt[2], box[2]],
+            ],
+            dtype=np.float32,
+        ) * np.float32(0.1)
+    else:
+        box_nm = None
+    return positions_nm, box_nm
+
+
 class AcemdReplicaExchange:
     """Hamiltonian replica exchange (HREX) across ACEMD 5 simulations with optional PLUMM biases.
 
     Implements the same alternating-pair Metropolis exchange criterion,
-    counter-based RNG, ``bias_order`` ("consistent" or "plumed"), and
-    ``EXCHANGES`` / ``REPLICA_INDEX`` output files as ``plumm.ReplicaExchange``.
+    counter-based RNG, ``bias_order`` ("consistent" or "plumed"),
+    ``EXCHANGES`` / ``REPLICA_INDEX`` logs, and default per-replica
+    ``{rank}/trajectory.xtc`` output as ``plumm.ReplicaExchange``.
     """
 
     def __init__(self, simulations, biases=None, *, temperature, exchange_interval, seed=None,
-                 output_dir=None, concurrent=None, bias_order="consistent"):
+                 output_dir=None, concurrent=None, bias_order="consistent", trajectory_interval=None):
         self.simulations = list(simulations)
         n = len(self.simulations)
         if n < 2:
@@ -2621,8 +2642,17 @@ class AcemdReplicaExchange:
             raise ValueError("temperature must be positive")
         self.beta = 1.0 / (self.temperature * unit.MOLAR_GAS_CONSTANT_R.value_in_unit(unit.kilojoule_per_mole / unit.kelvin))
         self.exchange_interval = positive_int(exchange_interval, "exchange_interval")
+        self.trajectory_interval, self._trajectory_auto = _resolve_trajectory_interval(
+            trajectory_interval, self.exchange_interval,
+        )
         self.seed = secrets.randbits(63) if seed is None else int(seed)
         self.output_dir = None if output_dir is None else Path(output_dir)
+        self._trajectory_enabled = [
+            self.output_dir is not None and self.trajectory_interval > 0
+            and not (self._trajectory_auto and getattr(s, "_has_native_trajectory", False))
+            for s in self.simulations
+        ]
+        self._writes_trajectories = any(self._trajectory_enabled)
         self.concurrent = concurrent
         self.bias_order = bias_order
         self.replica_index = list(range(n))
@@ -2630,22 +2660,44 @@ class AcemdReplicaExchange:
         self._attempts_per_pair = np.zeros(n - 1, dtype=np.int64)
         self._accepted_per_pair = np.zeros(n - 1, dtype=np.int64)
         self._writers = {}
+        self._trajectory_writers = {}
+        self._last_trajectory = -1
+        self._outputs_opened = False
         self._exchanges_log = []
 
-    def _open_outputs(self):
-        if self.output_dir is None or self._writers:
+    def _open_outputs(self, append=False):
+        if self.output_dir is None or self._outputs_opened:
             return
         n = len(self.simulations)
         self._writers["EXCHANGES"] = TableWriter(
             self.output_dir / "EXCHANGES",
             ["time", "step", "replica_a", "replica_b", "delta", "probability", "accepted"],
             {},
+            append=append,
         )
         self._writers["REPLICA_INDEX"] = TableWriter(
             self.output_dir / "REPLICA_INDEX",
             ["time", "step", *(f"r{i}" for i in range(n))],
             {},
+            append=append,
         )
+        for rank, (sim, enabled) in enumerate(zip(self.simulations, self._trajectory_enabled)):
+            if enabled:
+                self._trajectory_writers[rank] = XTCWriter(
+                    self.output_dir / str(rank) / "trajectory.xtc",
+                    sim.system.getNumParticles(),
+                    append=append,
+                )
+        self._outputs_opened = True
+
+    def _write_trajectories(self, step):
+        if not self._trajectory_writers:
+            return
+        time_ps = step * self.simulations[0].timestep * 1e-3
+        for rank, writer in self._trajectory_writers.items():
+            pos_nm, box_nm = _acemd_state_to_nm(self.simulations[rank], self.simulations[rank].state())
+            writer.write(pos_nm, box_nm, time_ps, step)
+        self._last_trajectory = step
 
     def _energy_at(self, sim, other_state):
         sim.set_state(positions=other_state["positions"], box=other_state["box"], tilt=other_state["tilt"])
@@ -2720,16 +2772,22 @@ class AcemdReplicaExchange:
             raise ValueError("steps must be nonnegative")
         if len({s.timestep for s in self.simulations}) != 1:
             raise ValueError("All replicas must use the same timestep")
+        opened_now = not self._outputs_opened
         self._open_outputs()
         current = self.simulations[0].current_step
         if any(s.current_step != current for s in self.simulations):
             raise ValueError("All replicas must be at the same step")
+        if opened_now and current == 0:
+            self._write_trajectories(0)
         target = current + steps
         iv = self.exchange_interval
 
         while current < target:
             next_ex = current + iv - (current % iv)
             nxt = min(target, next_ex)
+            if self._writes_trajectories:
+                next_tr = current + self.trajectory_interval - (current % self.trajectory_interval)
+                nxt = min(nxt, next_tr)
             is_exchange = (nxt % iv == 0)
             if is_exchange and self.bias_order == "consistent":
                 for b in self.biases:
@@ -2745,6 +2803,8 @@ class AcemdReplicaExchange:
             current = nxt
             if is_exchange:
                 self._attempt_exchanges(current)
+            if self._writes_trajectories and current % self.trajectory_interval == 0 and current > self._last_trajectory:
+                self._write_trajectories(current)
 
         for sim in self.simulations:
             sim.flush_outputs()
@@ -2757,6 +2817,9 @@ class AcemdReplicaExchange:
         for w in self._writers.values():
             w.close()
         self._writers.clear()
+        for w in self._trajectory_writers.values():
+            w.close()
+        self._trajectory_writers.clear()
         for sim in self.simulations:
             sim.close()
         for b in self.biases:
@@ -2775,12 +2838,13 @@ class AcemdMPIReplicaExchange:
 
     Supports packing all replicas onto one GPU with CUDA MPS or distributing across
     multiple GPUs. Pairwise coordinate/box exchanges use point-to-point ``sendrecv``,
-    with counter-based RNG and rank-0 ``EXCHANGES`` / ``REPLICA_INDEX`` outputs matching
-    ``AcemdReplicaExchange`` and ``plumm.mpi.MPIReplicaExchange``.
+    with counter-based RNG, rank-0 ``EXCHANGES`` / ``REPLICA_INDEX`` logs, and default
+    per-replica ``{rank}/trajectory.xtc`` output matching ``AcemdReplicaExchange`` and
+    ``plumm.mpi.MPIReplicaExchange``.
     """
 
     def __init__(self, simulation, bias=None, *, temperature, exchange_interval,
-                 seed=None, output_dir=None, bias_order="consistent", comm=None):
+                 seed=None, output_dir=None, bias_order="consistent", trajectory_interval=None, comm=None):
         if comm is None:
             from mpi4py import MPI
             comm = MPI.COMM_WORLD
@@ -2798,32 +2862,62 @@ class AcemdMPIReplicaExchange:
             raise ValueError("temperature must be positive")
         self.beta = 1.0 / (self.temperature * unit.MOLAR_GAS_CONSTANT_R.value_in_unit(unit.kilojoule_per_mole / unit.kelvin))
         self.exchange_interval = positive_int(exchange_interval, "exchange_interval")
+        self.trajectory_interval, self._trajectory_auto = _resolve_trajectory_interval(
+            trajectory_interval, self.exchange_interval,
+        )
         if seed is None:
             seed = self.comm.bcast(secrets.randbits(63) if self.rank == 0 else None, root=0)
         self.seed = int(seed)
         self.output_dir = None if output_dir is None else Path(output_dir)
+        self._trajectory_enabled = (
+            self.output_dir is not None and self.trajectory_interval > 0
+            and not (self._trajectory_auto and getattr(self.simulation, "_has_native_trajectory", False))
+        )
+        self._writes_trajectories = any(self.comm.allgather(self._trajectory_enabled))
         self.bias_order = bias_order
         self.replica_index = list(range(self.size))
         self.attempt_count = 0
         self._attempts_per_pair = np.zeros(self.size - 1, dtype=np.int64)
         self._accepted_per_pair = np.zeros(self.size - 1, dtype=np.int64)
         self._writers = {}
+        self._trajectory_writer = None
+        self._last_trajectory = -1
+        self._outputs_opened = False
         self._exchanges_log = []
         self._closed = False
 
-    def _open_outputs(self):
-        if self.rank != 0 or self.output_dir is None or self._writers:
+    def _open_outputs(self, append=False):
+        if self.output_dir is None or self._outputs_opened:
             return
-        self._writers["EXCHANGES"] = TableWriter(
-            self.output_dir / "EXCHANGES",
-            ["time", "step", "replica_a", "replica_b", "delta", "probability", "accepted"],
-            {},
-        )
-        self._writers["REPLICA_INDEX"] = TableWriter(
-            self.output_dir / "REPLICA_INDEX",
-            ["time", "step", *(f"r{i}" for i in range(self.size))],
-            {},
-        )
+        if self.rank == 0:
+            self._writers["EXCHANGES"] = TableWriter(
+                self.output_dir / "EXCHANGES",
+                ["time", "step", "replica_a", "replica_b", "delta", "probability", "accepted"],
+                {},
+                append=append,
+            )
+            self._writers["REPLICA_INDEX"] = TableWriter(
+                self.output_dir / "REPLICA_INDEX",
+                ["time", "step", *(f"r{i}" for i in range(self.size))],
+                {},
+                append=append,
+            )
+        if self._trajectory_enabled:
+            self._trajectory_writer = XTCWriter(
+                self.output_dir / str(self.rank) / "trajectory.xtc",
+                self.simulation.system.getNumParticles(),
+                append=append,
+            )
+        self._outputs_opened = True
+
+    def _write_trajectory(self, step):
+        if not self._writes_trajectories:
+            return
+        if self._trajectory_writer is not None:
+            time_ps = step * self.simulation.timestep * 1e-3
+            pos_nm, box_nm = _acemd_state_to_nm(self.simulation, self.simulation.state())
+            self._trajectory_writer.write(pos_nm, box_nm, time_ps, step)
+        self._last_trajectory = step
 
     def _attempt_exchanges(self, step):
         self.attempt_count += 1
@@ -2908,17 +3002,23 @@ class AcemdMPIReplicaExchange:
         timesteps = self.comm.allgather(self.simulation.timestep)
         if len(set(timesteps)) != 1:
             raise ValueError("All MPI replicas must use the same timestep")
+        opened_now = not self._outputs_opened
         self._open_outputs()
         cur_steps = self.comm.allgather(self.simulation.current_step)
         if len(set(cur_steps)) != 1:
             raise ValueError(f"All MPI replicas must be at the same step (got {cur_steps})")
         current = cur_steps[0]
+        if opened_now and current == 0:
+            self._write_trajectory(0)
         target = current + steps
         iv = self.exchange_interval
 
         while current < target:
             next_ex = current + iv - (current % iv)
             nxt = min(target, next_ex)
+            if self._writes_trajectories:
+                next_tr = current + self.trajectory_interval - (current % self.trajectory_interval)
+                nxt = min(nxt, next_tr)
             is_exchange = (nxt % iv == 0)
             if is_exchange and self.bias_order == "consistent":
                 if self.bias is not None and hasattr(self.bias, "_set_hold"):
@@ -2938,6 +3038,8 @@ class AcemdMPIReplicaExchange:
             current = nxt
             if is_exchange:
                 self._attempt_exchanges(current)
+            if self._writes_trajectories and current % self.trajectory_interval == 0 and current > self._last_trajectory:
+                self._write_trajectory(current)
 
         self.simulation.flush_outputs()
         self.comm.Barrier()
@@ -2952,6 +3054,9 @@ class AcemdMPIReplicaExchange:
         for w in self._writers.values():
             w.close()
         self._writers.clear()
+        if self._trajectory_writer is not None:
+            self._trajectory_writer.close()
+            self._trajectory_writer = None
         self.simulation.close()
         if self.bias is not None:
             self.bias.close()

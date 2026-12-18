@@ -85,7 +85,9 @@ Biases and sampling schemes in `plumm.acemd`:
 - **`AcemdReplicaExchange`** and **`AcemdMPIReplicaExchange`**: Hamiltonian replica exchange across `AcemdSimulation`
   instances (in-process or one replica per MPI rank via pairwise `sendrecv`, supporting CUDA MPS on a single GPU or
   multi-GPU execution) with optional per-replica PLUMM biases or `AcemdBiasStack`, `bias_order="consistent"` and
-  `bias_order="plumed"`, counter-based RNG, and `EXCHANGES` / `REPLICA_INDEX` outputs.
+  `bias_order="plumed"`, counter-based RNG, `EXCHANGES` / `REPLICA_INDEX` logs, and default per-replica
+  `{rank}/trajectory.xtc` output (controlled by `trajectory_interval`, defaulting to `exchange_interval`; `0` or
+  `False` disables it; skipped automatically for replicas that already configure native ACEMD trajectory output).
 
 ## Usage
 

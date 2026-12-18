@@ -1,0 +1,58 @@
+name: PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+
+concurrency:
+  group: pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    # Skip draft PRs and external fork PRs (GitHub withholds repo secrets on fork events).
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Run Claude PR Review
+        uses: anthropics/claude-code-action@v1
+        with:
+          # Configure either ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN in repo secrets.
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          track_progress: true
+          prompt: |
+            Review pull request #${{ github.event.pull_request.number }} in ${{ github.repository }}.
+
+            Read `AGENTS.md` first and check the diff against all repository conventions:
+            1. **Correctness & physics**: PLUMED units (kJ/mol, nm, ps, rad), periodic boundary conditions, analytical force-energy consistency, numerical edge cases, and agreement with PLUMED where applicable.
+            2. **Python / native parity**: when changing a bias, CV, or file format, verify Python (Reference) and native (`native/`) paths stay in agreement and both are tested.
+            3. **Compatibility**: changes to checkpoint, grid, or table semantics must fail loudly rather than silently misreading old state; `COLVAR`/`HILLS`/`KERNELS` output stays PLUMED-readable.
+            4. **Tests**: behavior changes and bug fixes include targeted tests covering edge cases.
+            5. **Documentation & style**: relevant `docs/` pages are updated in the same change and read as finished reference material (no dates, commit hashes, version histories, or before/after prose).
+            6. **Scope hygiene**: no one-off benchmark/plotting scripts, credentials, machine-specific paths, or large structures/topologies outside Git LFS.
+
+            Workflow:
+            - Inspect the PR with `gh pr view` and `gh pr diff`, and read surrounding repository files as needed for context.
+            - Post line-specific findings with `mcp__github_inline_comment__create_inline_comment` only for concrete bugs, parity gaps, missing tests, or convention violations (skip nitpicks and praise).
+            - Submit a single formal review verdict at the end:
+              - If no blocking issues remain, approve with:
+                `gh pr review ${{ github.event.pull_request.number }} --approve --body "<concise summary>"`
+                (If GitHub rejects `--approve` due to Actions workflow permissions, fall back to `--comment` with a clear approval summary and note that "Allow GitHub Actions to create and approve pull requests" must be enabled in repository settings.)
+              - If blocking issues exist, request changes with:
+                `gh pr review ${{ github.event.pull_request.number }} --request-changes --body "<concise list of required changes>"`
+          claude_args: |
+            --allowedTools "Read,Glob,Grep,mcp__github_inline_comment__create_inline_comment,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr review:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*)"

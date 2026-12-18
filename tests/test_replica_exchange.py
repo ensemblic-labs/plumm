@@ -469,3 +469,96 @@ def test_default_trajectories_skip_existing_reporter(tmp_path):
     assert (tmp_path/"custom-0.xtc").is_file()
     assert not (out/"0"/"trajectory.xtc").exists()
     assert (out/"1"/"trajectory.xtc").is_file()
+
+
+def test_checkpoint_validates_trajectories_and_legacy_checkpoints(tmp_path):
+    """Non-MPI load_checkpoint validates trajectory.xtc digests and rejects legacy/missing files loudly."""
+    import json
+    import zipfile
+
+    def make_sims():
+        return [simulation(pair_system(), seed=10+k, x=0.4+0.1*k) for k in range(2)]
+
+    # 1. Post-checkpoint trajectory frames (with EXCHANGES and REPLICA_INDEX untouched) fail loudly.
+    out = tmp_path/"overrun"
+    paths = [tmp_path/f"r{k}.zip" for k in range(2)]
+    ex_ckpt = tmp_path/"ex.zip"
+    with ReplicaExchange(make_sims(), temperature=300, exchange_interval=10, seed=1,
+                         output_dir=out, trajectory_interval=5) as hrex:
+        hrex.step(10)
+        hrex.save_checkpoint(paths, ex_ckpt)
+        # Step 5 more: writes frame 15 to {0,1}/trajectory.xtc without touching EXCHANGES or REPLICA_INDEX.
+        exchanges_before = (out/"EXCHANGES").read_bytes()
+        index_before = (out/"REPLICA_INDEX").read_bytes()
+        hrex.step(5)
+        assert (out/"EXCHANGES").read_bytes() == exchanges_before
+        assert (out/"REPLICA_INDEX").read_bytes() == index_before
+
+    with ReplicaExchange(make_sims(), temperature=300, exchange_interval=10, seed=1,
+                         output_dir=out, trajectory_interval=5) as hrex:
+        with pytest.raises(ValueError, match="Output logs differ from checkpoint"):
+            hrex.load_checkpoint(paths, ex_ckpt)
+
+    # 2. Missing trajectory file fails with ValueError (not bare FileNotFoundError).
+    out_missing = tmp_path/"missing"
+    paths_m = [tmp_path/f"rm{k}.zip" for k in range(2)]
+    ex_m = tmp_path/"exm.zip"
+    with ReplicaExchange(make_sims(), temperature=300, exchange_interval=5, seed=2, output_dir=out_missing) as hrex:
+        hrex.step(10)
+        hrex.save_checkpoint(paths_m, ex_m)
+    (out_missing/"0"/"trajectory.xtc").unlink()
+    with ReplicaExchange(make_sims(), temperature=300, exchange_interval=5, seed=2, output_dir=out_missing) as hrex:
+        with pytest.raises(ValueError, match="Output file missing"):
+            hrex.load_checkpoint(paths_m, ex_m)
+
+    # 3. Pre-trajectory checkpoint (no trajectory_interval or trajectory digests in exchange.json):
+    #    default trajectory_interval fails loudly with guidance; trajectory_interval=0 resumes cleanly.
+    out_legacy = tmp_path/"legacy"
+    paths_l = [tmp_path/f"rl{k}.zip" for k in range(2)]
+    ex_l = tmp_path/"exl.zip"
+    with ReplicaExchange(make_sims(), temperature=300, exchange_interval=5, seed=3,
+                         output_dir=out_legacy, trajectory_interval=0) as hrex:
+        hrex.step(10)
+        hrex.save_checkpoint(paths_l, ex_l)
+    with zipfile.ZipFile(ex_l) as archive:
+        meta = json.loads(archive.read("exchange.json"))
+    meta.pop("trajectory_interval", None)
+    meta.pop("last_trajectory", None)
+    with zipfile.ZipFile(ex_l, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("exchange.json", json.dumps(meta, sort_keys=True))
+
+    with ReplicaExchange(make_sims(), temperature=300, exchange_interval=5, seed=3, output_dir=out_legacy) as hrex:
+        with pytest.raises(ValueError, match="trajectory_interval=0"):
+            hrex.load_checkpoint(paths_l, ex_l)
+    with ReplicaExchange(make_sims(), temperature=300, exchange_interval=5, seed=3,
+                         output_dir=out_legacy, trajectory_interval=0) as hrex:
+        hrex.load_checkpoint(paths_l, ex_l)
+        hrex.step(10)
+        assert not (out_legacy/"0"/"trajectory.xtc").exists()
+
+    # 4. Mismatched per-replica trajectory set (custom reporter dropped on resume) fails loudly.
+    from plumm.systems import alanine
+
+    def make_ala_sims(with_custom):
+        sims = []
+        for k in range(2):
+            top, sys_, pos, _ = alanine()
+            sim = app.Simulation(top, sys_, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
+            sim.context.setPositions(pos)
+            sim.context.setVelocitiesToTemperature(300, 20+k)
+            if with_custom and k == 0:
+                sim.reporters.append(app.XTCReporter(str(tmp_path/"ala-custom-0.xtc"), 5))
+            sims.append(sim)
+        return sims
+
+    out_custom = tmp_path/"custom_ckpt"
+    paths_c = [tmp_path/f"rc{k}.zip" for k in range(2)]
+    ex_c = tmp_path/"exc.zip"
+    with ReplicaExchange(make_ala_sims(True), temperature=300, exchange_interval=5, seed=4,
+                         output_dir=out_custom) as hrex:
+        hrex.step(10)
+        hrex.save_checkpoint(paths_c, ex_c)
+    with ReplicaExchange(make_ala_sims(False), temperature=300, exchange_interval=5, seed=4,
+                         output_dir=out_custom) as hrex:
+        with pytest.raises(ValueError, match="trajectory configuration"):
+            hrex.load_checkpoint(paths_c, ex_c)

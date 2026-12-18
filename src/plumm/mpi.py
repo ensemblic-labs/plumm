@@ -250,7 +250,6 @@ class MPIReplicaExchange(ReplicaExchange):
         for replica, replica_path in zip(self._replicas, paths):
             replica.save(str(replica_path))
         # Parent metadata calls _current_step: all ranks participate.
-        import hashlib
         metadata = dict(version=1, n=len(self), temperature=self.temperature,
                         exchange_interval=self.exchange_interval, trajectory_interval=self.trajectory_interval,
                         seed=self.seed, bias_order=self.bias_order, step=step, configurations=self.configurations,
@@ -258,8 +257,7 @@ class MPIReplicaExchange(ReplicaExchange):
                         probability_sums=self.probability_sums, last_attempt=self._last_attempt,
                         last_trajectory=self._last_trajectory)
         def write():
-            metadata['outputs'] = {name: hashlib.sha256(w.path.read_bytes()).hexdigest()
-                                   for name, w in self._writers.items() if w is not None}
+            metadata['outputs'] = self._output_digests()
             target = Path(path)
             target.parent.mkdir(parents=True, exist_ok=True)
             fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=target.name+'.')

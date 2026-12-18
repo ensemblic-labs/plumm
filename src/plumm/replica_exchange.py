@@ -31,6 +31,15 @@ def _resolve_trajectory_interval(trajectory_interval, exchange_interval):
     return positive_int(trajectory_interval, "trajectory_interval"), False
 
 
+def _file_sha256(path):
+    """Streaming SHA-256 hex digest of a file (handles large XTC trajectories without reading them whole)."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        while chunk := stream.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _uniform(seed, attempt, pair):
     """Uniform deviate in [0, 1) for one pair of one exchange attempt (counter-based, as plumm.abf.gaussian)."""
     h = _splitmix(_splitmix(_splitmix(seed) ^ (attempt & _MASK)) ^ pair)
@@ -574,13 +583,21 @@ class ReplicaExchange:
                     replica.write_trajectory(None if cached is None else cached[1][rank])
         self._last_trajectory = step
 
+    def _output_digests(self):
+        digests = {name: _file_sha256(w.path) for name, w in self._writers.items() if w is not None}
+        if self.output_dir is not None and self._writers:
+            for rank, enabled in enumerate(self._trajectory_enabled):
+                if enabled:
+                    rel = f"{rank}/trajectory.xtc"
+                    digests[rel] = _file_sha256(self.output_dir/rel)
+        return digests
+
     def _metadata(self):
         return dict(version=1, n=len(self), temperature=self.temperature, exchange_interval=self.exchange_interval,
                     trajectory_interval=self.trajectory_interval, seed=self.seed, bias_order=self.bias_order,
                     step=self._current_step(), configurations=self.configurations, attempts=self.attempts,
                     accepted=self.accepted, probability_sums=self.probability_sums, last_attempt=self._last_attempt,
-                    last_trajectory=self._last_trajectory,
-                    outputs={name: hashlib.sha256(w.path.read_bytes()).hexdigest() for name, w in self._writers.items()})
+                    last_trajectory=self._last_trajectory, outputs=self._output_digests())
 
     def save_checkpoint(self, paths, path):
         """Write each replica's checkpoint to paths[i] (its bias's save_checkpoint, or the Simulation's) and
@@ -614,17 +631,34 @@ class ReplicaExchange:
         metadata.setdefault("bias_order", "consistent")
         if metadata["version"] != 1 or any(metadata[k] != v for k, v in expected.items()):
             raise ValueError("Checkpoint replica-exchange configuration does not match")
-        if "trajectory_interval" in metadata and metadata["trajectory_interval"] != self.trajectory_interval:
+        if "trajectory_interval" not in metadata:
+            if self._writes_trajectories:
+                raise ValueError(
+                    "Checkpoint was saved without per-replica trajectories; pass trajectory_interval=0 to resume it")
+        elif metadata["trajectory_interval"] != self.trajectory_interval:
             raise ValueError("Checkpoint replica-exchange configuration does not match")
         for replica, replica_path in zip(self._replicas, paths):
             replica.load(str(replica_path))
         if self._current_step() != metadata["step"]:
             raise ValueError("Checkpoint step mismatch")
-        for name, digest in metadata["outputs"].items():
-            if self.output_dir is None or hashlib.sha256((self.output_dir/name).read_bytes()).hexdigest() != digest:
-                raise ValueError("Output logs differ from checkpoint; restore matching logs or use a new run")
         if bool(metadata["outputs"]) != (self.output_dir is not None):
             raise ValueError("Checkpoint and run must use the same output policy")
+        if self.output_dir is not None:
+            expected_outputs = set(self._schemas())
+            for rank, enabled in enumerate(self._trajectory_enabled):
+                if enabled:
+                    expected_outputs.add(f"{rank}/trajectory.xtc")
+            if set(metadata["outputs"]) != expected_outputs:
+                raise ValueError(
+                    "Checkpoint output files do not match this run's trajectory configuration; "
+                    "pass matching reporters and trajectory_interval")
+            for name, digest in metadata["outputs"].items():
+                output_path = self.output_dir/name
+                if not output_path.is_file():
+                    raise ValueError(f"Output file missing for checkpoint: {output_path}; "
+                                     "restore matching outputs or use a new run")
+                if _file_sha256(output_path) != digest:
+                    raise ValueError("Output logs differ from checkpoint; restore matching logs or use a new run")
         self.configurations = metadata["configurations"]
         self.attempts, self.accepted = metadata["attempts"], metadata["accepted"]
         self.probability_sums = metadata["probability_sums"]

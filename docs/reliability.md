@@ -156,7 +156,14 @@ Every rank makes the same calls (`mpirun -np 8 python script.py`).
 
 - **Launch or resume.** A directory with a complete checkpoint is resumed,
   with its outputs rolled back to the checkpoint; any other directory must
-  be new. The exchange settings may not change between launches.
+  be new. The exchange settings (`temperature`, `exchange_interval`, `seed`,
+  `bias_order`, and `trajectory_interval`) are recorded in `manifest.json`
+  and may not change between launches. As in `MPIReplicaExchange`,
+  `trajectory_interval=None` writes `{rank}/trajectory.xtc` for every replica
+  at `exchange_interval` steps (skipping replicas with an existing
+  `XTCReporter` or `DCDReporter`), a positive integer sets a custom stride,
+  and `0`/`False` disables it; every rank's trajectory is included in
+  checkpoint bundles and rolled back on restore.
 - **The doctor is in the loop.** After every checkpoint rank 0 reads what
   was appended (`Doctor.update` and `check_checkpoint`); an error raises
   `RunCheckError` on every rank and warnings are logged. A resume checks the

@@ -484,5 +484,5 @@ def test_accept_output_file_options_of_the_oneopes_inputs(tmp_path):
                     "opesX: OPES_EXPANDED ARG=ecv.* FILE=DeltaFs.data PACE=10 CALC_WORK\n")
     setup = from_amber(DATA/"diala.prmtop", DATA/"diala.inpcrd")
     out = tmp_path / "out"
-    result = read_plumed(path, setup.system, out, temperature=300, grids={"rg": (0.1, 1.0, 181)})
+    result = read_plumed(path, setup.system, out, temperature=300, grids={"rg": (0.1, 1.0, 181)}, backend="host")
     assert [b.label for b in result.biases] == ["opes", "opesX"]

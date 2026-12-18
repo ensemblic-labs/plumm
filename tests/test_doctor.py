@@ -11,7 +11,7 @@ from plumm.doctor import Doctor, check_run, replica_consistency
 from plumm.io import TableWriter, read_table
 from plumm.systems import oscillator
 
-from conftest import make_simulation
+from conftest import make_simulation, require_native
 
 DT = 0.002
 COLVAR = ["time", "r", "opes.bias", "opes.rct", "opes.zed", "opes.neff", "opes.nker"]
@@ -231,6 +231,7 @@ def hrex(directory, steps, reporter=False):
 
 
 def test_a_real_run_passes_and_the_cli_reports_it(tmp_path, capsys):
+    require_native()
     hrex(tmp_path/"run", 6000)
     report = check_run(tmp_path/"run")
     assert report.ok and not report.warnings, str(report)

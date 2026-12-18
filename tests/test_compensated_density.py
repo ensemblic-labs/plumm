@@ -10,7 +10,7 @@ from conftest import make_simulation, require_native
 
 def test_added_then_removed_kernel_cancels_exactly():
     _, system, _, variables = alanine()
-    bias = OPES(system, variables)
+    bias = OPES(system, variables, backend="host")
     rng = np.random.default_rng(3)
     centers = rng.uniform(-3, 3, (40, 2))
     sigmas = rng.uniform(.1, .4, (40, 2))
@@ -77,7 +77,7 @@ def test_high_barrier_device_decisions_match_host(platform_name):
 
 def test_checkpoints_without_residual_still_restore(tmp_path):
     _, system, positions, variables = oscillator()
-    bias = OPES(system, variables, barrier=50, pace=5, report_interval=5, output_dir=tmp_path)
+    bias = OPES(system, variables, barrier=50, pace=5, report_interval=5, output_dir=tmp_path, backend="host")
     sim = make_simulation(system, positions, langevin=True)
     bias.step(sim, 200)
     state = bias._adaptive_state()

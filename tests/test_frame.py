@@ -271,6 +271,7 @@ def test_checkpoint_moves_to_another_cpu(tmp_path, monkeypatch, stacked):
     """A checkpoint restores where BLAS centres the template's reference with other last bits (another CPU): the CV
     functions are compared to rounding, the System as the checkpoint's host serialized it (a wall's CV in no bias
     included; in a stack, also for a member without frame CVs, restored first); a real change is refused."""
+    require_native()
     centre = _FrameKernel.__init__
 
     def build(shift):

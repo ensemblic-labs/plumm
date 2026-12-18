@@ -28,7 +28,7 @@ def build(kind, output, platform="Reference", **options):
                             output_dir=output, **options)
     else:
         cls = OPESExplore if kind == "explore" else OPES
-        defaults = dict(bias_backend="device") if kind == "device" else {}
+        defaults = dict(bias_backend="device") if kind == "device" else dict(backend="host")
         bias = cls(system, variables, barrier=10, pace=10, report_interval=5, output_dir=output,
                    **{**defaults, **options})
     return make_simulation(system, positions, platform, langevin=True), bias

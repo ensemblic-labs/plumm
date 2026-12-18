@@ -182,7 +182,7 @@ def run(out, chunks, checkpoint_after=None, stacked=False, backend="host"):
         if stacked:
             import cvpack
             explore = OPESExplore(system, [Variable(cvpack.Distance(0, 3, name="d"), 0.04, 0, 1.5, 301)],
-                                  barrier=10, pace=5, output_dir=out/"explore")
+                                  barrier=10, pace=5, output_dir=out/"explore", backend=backend)
             bias = BiasStack([bias, explore])
         return bias, make_simulation(system, POSITIONS)
     bias, sim = build()

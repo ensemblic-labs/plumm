@@ -14,6 +14,7 @@ import pytest
 from plumm import HarmonicRestraint, Metadynamics, OPES, ReplicaExchange, Variable
 from plumm.io import read_table
 from plumm.replica_exchange import _uniform
+from conftest import require_native
 
 R = unit.MOLAR_GAS_CONSTANT_R.value_in_unit(unit.kilojoule_per_mole/unit.kelvin)
 
@@ -98,7 +99,7 @@ def test_exchange_bias_order(tmp_path, kind, backend, bias_order):
     Massless particles stay put, so the expected energies are the live replicas' at each other's positions
     just before the step (and, for "plumed" partner terms, just after it)."""
     if backend == "device":
-        pytest.importorskip("plumm.native").load()
+        require_native()
     simulations, biases = [], []
     for k, x in enumerate((0.42, 0.55, 0.61)):
         system = pair_system(barrier=5.0, mass=0)
@@ -268,13 +269,13 @@ def test_ground_replica_samples_boltzmann(tmp_path):
     assert len(set(index[:, 2].astype(int))) == 4
 
 
-def build_replica(index, platform_name="Reference", output=None, fail=None):
+def build_replica(index, platform_name="Reference", output=None, fail=None, backend=None):
     """Replica ``index`` of a 3-replica umbrella ladder; replica 1 carries OPES (module level: picklable)."""
     if index == fail:
         raise RuntimeError("replica build failed on purpose")
     system = pair_system()
     HarmonicRestraint(system, distance(), 0.4+0.1*index, 300)
-    bias = OPES(system, [distance()], barrier=15, pace=50, report_interval=50,
+    bias = OPES(system, [distance()], barrier=15, pace=50, report_interval=50, backend=backend,
                 output_dir=None if output is None else Path(output)/f"replica{index}") if index == 1 else None
     sim = simulation(system, platform_name, seed=10+index, x=0.4+0.1*index)
     return sim if bias is None else (sim, bias)
@@ -302,6 +303,7 @@ def run_processes(tmp_path, name, chunks, platform_name, checkpoint_after=None):
 
 def test_processes_are_exact_on_reference(tmp_path):
     """Each worker has its own Reference random-number stream: chunked and restored runs are bit-identical."""
+    require_native()
     one, positions = run_processes(tmp_path, "one", [600], "Reference")
     chunks, chunk_positions = run_processes(tmp_path, "chunks", [1, 39, 0, 200, 117, 243], "Reference")
     restored, restored_positions = run_processes(tmp_path, "restored", [280, 320], "Reference", checkpoint_after=0)
@@ -328,7 +330,8 @@ def test_processes_match_one_process_on_cuda(tmp_path):
 
 def test_worker_errors_are_reported(tmp_path):
     with pytest.raises(RuntimeError, match="replica build failed on purpose"):
-        ReplicaExchange.in_processes(partial(build_replica, fail=2), 3, temperature=300, exchange_interval=10)
+        ReplicaExchange.in_processes(partial(build_replica, fail=2, backend="host"), 3, temperature=300,
+                                     exchange_interval=10)
 
 
 class _EnergyReporter:

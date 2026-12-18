@@ -8,12 +8,13 @@ import pytest
 from plumm import OPESExplore
 from plumm.cli import main
 from plumm.io import read_table
-from conftest import make_simulation
+from conftest import make_simulation, require_native
 from test_biases import pair
 from test_opes import distance, setup
 
 
 def test_explore_defaults_and_validation():
+    require_native()
     bias = OPESExplore(pair(), [distance()], barrier=20)
     gamma = 20/bias.kT
     assert bias.prefactor == pytest.approx(gamma-1)
@@ -77,6 +78,7 @@ def test_explore_floor_and_fes_scaling():
 
 
 def test_explore_rejects_metad_checkpoint(tmp_path):
+    require_native()
     sim, bias = setup()
     bias.step(sim, 10)
     bias.save_checkpoint(sim, tmp_path/"metad.zip")
@@ -88,6 +90,7 @@ def test_explore_rejects_metad_checkpoint(tmp_path):
 
 
 def test_explore_cli_and_restart(tmp_path):
+    require_native()
     args = ["run", "--method", "opes-explore", "--platform", "Reference",
             "--steps", "20", "--pace", "10", "--report-interval", "10", "--output", str(tmp_path)]
     main(args)

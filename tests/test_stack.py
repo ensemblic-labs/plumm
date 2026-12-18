@@ -141,13 +141,15 @@ def test_stack_validation(tmp_path):
     a, b = three_particles(1.0), three_particles(1.0)
     r1, r2 = variables()
     with pytest.raises(ValueError, match="same System"):
-        BiasStack([OPESExplore(a, [r1], pace=2), OPESExplore(b, [r2], pace=2)])
+        BiasStack([OPESExplore(a, [r1], pace=2, backend="host"), OPESExplore(b, [r2], pace=2, backend="host")])
     with pytest.raises(ValueError, match="own output_dir"):
-        BiasStack([OPESExplore(a, [r1], pace=2, output_dir=tmp_path), OPESExplore(a, [r2], pace=2, output_dir=tmp_path)])
+        BiasStack([OPESExplore(a, [r1], pace=2, output_dir=tmp_path, backend="host"),
+                   OPESExplore(a, [r2], pace=2, output_dir=tmp_path, backend="host")])
     with pytest.raises(TypeError, match="cannot be stacked"):
         BiasStack([object()])
     system = three_particles(1.0)
-    first, second = OPESExplore(system, [r1], pace=2), OPESExplore(system, [r2], pace=2)
+    first = OPESExplore(system, [r1], pace=2, backend="host")
+    second = OPESExplore(system, [r2], pace=2, backend="host")
     stack = BiasStack([first, second])
     sim = make_simulation(system, [[0, 0, 0], [0.5, 0, 0], [0.5, 0.45, 0]])
     stack.step(sim, 4)

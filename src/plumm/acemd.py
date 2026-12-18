@@ -725,7 +725,17 @@ def run_acemd(system, positions, biases=(), *, box=None, box_tilt=None, steps=0,
     )
 
 
-class AcemdOPES:
+class _NoCheckpointMixin:
+    """Refuse checkpoint/restart calls loudly on ACEMD backend classes that do not persist state."""
+
+    def save_checkpoint(self, *args, **kwargs):
+        raise NotImplementedError(f"{type(self).__name__} does not implement checkpointing or restart")
+
+    def load_checkpoint(self, *args, **kwargs):
+        raise NotImplementedError(f"{type(self).__name__} does not implement checkpointing or restart")
+
+
+class AcemdOPES(_NoCheckpointMixin):
     """GPU-resident OPES_METAD bias running inside ACEMD 5 via its C/CUDA bias hook."""
 
     _explore = False
@@ -1098,7 +1108,7 @@ class AcemdOPESExplore(AcemdOPES):
     _algorithm = "OPES_METAD_EXPLORE"
 
 
-class AcemdMetadynamics:
+class AcemdMetadynamics(_NoCheckpointMixin):
     """GPU-resident standard or well-tempered metadynamics (PLUMED stretched-gaussian hills) inside ACEMD 5.
 
     By default ``grid=True`` evaluates the bias on a 1D-3D GPU cubic spline grid
@@ -1612,7 +1622,7 @@ class AcemdMovingRestraint(AcemdRestraint):
         return self.state()["total_work"]
 
 
-class AcemdBiasStack:
+class AcemdBiasStack(_NoCheckpointMixin):
     """Stack multiple GPU-resident ACEMD biases (OPES, restraints, walls, OPESExpanded) on one simulation."""
 
     def __init__(self, biases):
@@ -1656,7 +1666,7 @@ class AcemdBiasStack:
         self.close()
 
 
-class AcemdOPESExpanded:
+class AcemdOPESExpanded(_NoCheckpointMixin):
     """GPU-resident OPES_EXPANDED with ECV_MULTITHERMAL running inside ACEMD 5.
 
     Evaluates V(U) = -kT log[(1/N) sum_k exp(-(beta_k - beta) U + DeltaF_k / kT)]
@@ -1907,7 +1917,7 @@ class AcemdOPESExpanded:
             pass
 
 
-class AcemdExtendedABF:
+class AcemdExtendedABF(_NoCheckpointMixin):
     """GPU-resident extended-system ABF (eABF + CZAR, PLUMED DRR) inside ACEMD 5.
 
     Runs the exact extended-variable Langevin dynamics and ABF/CZAR grid updates
@@ -2383,7 +2393,7 @@ def _advance_simulations(simulations, steps, concurrent=None, per_sim_fn=None):
             raise err
 
 
-class AcemdMultipleWalkers:
+class AcemdMultipleWalkers(_NoCheckpointMixin):
     """Multiple ACEMD 5 walkers sharing one OPES, OPESExplore, or Metadynamics bias
     (PLUMED ``WALKERS_MPI`` semantics).
 
@@ -2615,7 +2625,7 @@ def _acemd_state_to_nm(sim, state):
     return positions_nm, box_nm
 
 
-class AcemdReplicaExchange:
+class AcemdReplicaExchange(_NoCheckpointMixin):
     """Hamiltonian replica exchange (HREX) across ACEMD 5 simulations with optional PLUMM biases.
 
     Implements the same alternating-pair Metropolis exchange criterion,
@@ -2841,7 +2851,7 @@ class AcemdReplicaExchange:
         self.close()
 
 
-class AcemdMPIReplicaExchange:
+class AcemdMPIReplicaExchange(_NoCheckpointMixin):
     """Collective MPI Hamiltonian replica exchange (one AcemdSimulation per MPI rank).
 
     Supports packing all replicas onto one GPU with CUDA MPS or distributing across

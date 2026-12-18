@@ -1,8 +1,17 @@
-"""Parity and end-to-end tests for the GPU-resident ACEMD 5 PLUMM backend."""
+"""Parity, PLUMED oracle, and unit tests for the GPU-resident ACEMD 5 PLUMM backend.
+
+GPU/ACEMD tests skip unless ``acemd_engine`` and ``libplumm_acemd.so`` are available;
+set ``PLUMM_TEST_ACEMD=1`` to fail instead of skipping. Set ``PLUMM_TEST_PLUMED=1``
+to run direct ACEMD-vs-PLUMED ``driver`` oracle checks, and optionally set
+``PLUMM_ACEMD_DHFR_DIR`` to run the periodic PME CUDA-graph test on DHFR instead of
+the built-in solvated alanine dipeptide box.
+"""
 
 import math
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -45,21 +54,27 @@ from plumm.doctor import check_run
 from plumm.io import read_table
 from plumm.systems import alanine
 
-# Allow finding a sibling acemd-engine checkout when PYTHONPATH is not set.
-_SIBLING_ACEMD = Path(__file__).resolve().parents[2] / "acemd-engine" / "python"
-if _SIBLING_ACEMD.is_dir() and str(_SIBLING_ACEMD) not in sys.path:
-    sys.path.insert(0, str(_SIBLING_ACEMD))
-
 try:
     import acemd_engine  # noqa: F401
     _ACEMD_IMPORTABLE = True
 except ImportError:
     _ACEMD_IMPORTABLE = False
 
-pytestmark = pytest.mark.skipif(
-    not (_ACEMD_IMPORTABLE and acemd_lib_available()),
-    reason="acemd_engine or libplumm_acemd.so not available",
-)
+
+def require_acemd():
+    """Skip unless acemd_engine and libplumm_acemd.so are available; PLUMM_TEST_ACEMD=1 fails instead."""
+    if not (_ACEMD_IMPORTABLE and acemd_lib_available()):
+        msg = "acemd_engine or libplumm_acemd.so not available (set PLUMM_TEST_ACEMD=1 to require ACEMD tests)"
+        if os.getenv("PLUMM_TEST_ACEMD") == "1":
+            raise RuntimeError(msg)
+        pytest.skip(msg)
+
+
+@pytest.fixture(autouse=True)
+def _require_acemd_unless_offline(request):
+    if request.cls is TestAcemdOffline:
+        return
+    require_acemd()
 
 KCAL_A_TO_KJ_NM = 4.184 * 10.0
 
@@ -597,29 +612,54 @@ def test_end_to_end_opes_md_and_doctor(tmp_path, explore):
 
 
 def test_solvated_periodic_dhfr_opes_and_wall_cuda_graphs(tmp_path):
-    """Verify periodic PME + constraints + 16-step CUDA graph batching + GPU OPES + RMSD wall on DHFR."""
-    dhfr_dir = Path(__file__).resolve().parents[2] / "acemd-engine" / "inputs"
-    if not (dhfr_dir / "dhfr.prmtop").exists():
-        pytest.skip("acemd-engine DHFR test input not found")
+    """Verify periodic PME + constraints + 16-step CUDA graph batching + GPU OPES + RMSD wall.
 
-    prmtop = app.AmberPrmtopFile(str(dhfr_dir / "dhfr.prmtop"))
-    pdb = app.PDBFile(str(dhfr_dir / "dhfr.pdb"))
-    system = prmtop.createSystem(
-        nonbondedMethod=app.PME,
-        nonbondedCutoff=0.9 * unit.nanometer,
-        switchDistance=0.75 * unit.nanometer,
-        constraints=app.HBonds,
-        rigidWater=True,
-        hydrogenMass=4.0 * unit.amu,
-    )
-    atoms = list(prmtop.topology.atoms())
-    res2 = [a for a in atoms if a.residue.index == 1]
-    by_name = {a.name: a.index for a in res2}
-    res1_c = next(a.index for a in atoms if a.residue.index == 0 and a.name == "C")
-    phi_var = Variable(cvpack.Torsion(res1_c, by_name["N"], by_name["CA"], by_name["C"], name="phi"),
-                       0.35, -math.pi, math.pi, 129)
-    ca_atoms = [a.index for a in atoms if a.name == "CA"][:20]
-    rmsd_var = Variable(PlumedRMSD(pdb.positions, ca_atoms, type="optimal", pbc=True, name="ca_rmsd"),
+    Uses ``PLUMM_ACEMD_DHFR_DIR`` (containing ``dhfr.prmtop`` and ``dhfr.pdb``) when set,
+    otherwise builds a self-contained solvated periodic alanine dipeptide box via OpenMM.
+    """
+    dhfr_env = os.getenv("PLUMM_ACEMD_DHFR_DIR")
+    if dhfr_env:
+        dhfr_dir = Path(dhfr_env)
+        if not (dhfr_dir / "dhfr.prmtop").is_file() or not (dhfr_dir / "dhfr.pdb").is_file():
+            raise FileNotFoundError(f"PLUMM_ACEMD_DHFR_DIR={dhfr_dir} does not contain dhfr.prmtop and dhfr.pdb")
+        prmtop = app.AmberPrmtopFile(str(dhfr_dir / "dhfr.prmtop"))
+        pdb = app.PDBFile(str(dhfr_dir / "dhfr.pdb"))
+        topology, positions = prmtop.topology, pdb.positions
+        system = prmtop.createSystem(
+            nonbondedMethod=app.PME,
+            nonbondedCutoff=0.9 * unit.nanometer,
+            switchDistance=0.75 * unit.nanometer,
+            constraints=app.HBonds,
+            rigidWater=True,
+            hydrogenMass=4.0 * unit.amu,
+        )
+        atoms = list(topology.atoms())
+        res2 = [a for a in atoms if a.residue.index == 1]
+        by_name = {a.name: a.index for a in res2}
+        res1_c = next(a.index for a in atoms if a.residue.index == 0 and a.name == "C")
+        phi_var = Variable(cvpack.Torsion(res1_c, by_name["N"], by_name["CA"], by_name["C"], name="phi"),
+                           0.35, -math.pi, math.pi, 129)
+        rmsd_atoms = [a.index for a in atoms if a.name == "CA"][:20]
+    else:
+        data_dir = Path(__file__).resolve().parent / "data"
+        prmtop = app.AmberPrmtopFile(str(data_dir / "diala.prmtop"))
+        inpcrd = app.AmberInpcrdFile(str(data_dir / "diala.inpcrd"))
+        ff = app.ForceField("amber14-all.xml", "amber14/tip3p.xml")
+        modeller = app.Modeller(prmtop.topology, inpcrd.positions)
+        modeller.addSolvent(ff, model="tip3p", boxSize=mm.Vec3(2.4, 2.4, 2.4) * unit.nanometer)
+        topology, positions = modeller.topology, modeller.positions
+        system = ff.createSystem(
+            topology,
+            nonbondedMethod=app.PME,
+            nonbondedCutoff=0.9 * unit.nanometer,
+            constraints=app.HBonds,
+            rigidWater=True,
+            hydrogenMass=4.0 * unit.amu,
+        )
+        phi_var = Variable(cvpack.Torsion(4, 6, 8, 14, name="phi"), 0.35, -math.pi, math.pi, 129)
+        rmsd_atoms = [1, 4, 6, 8, 14, 16, 18]
+
+    rmsd_var = Variable(PlumedRMSD(positions, rmsd_atoms, type="optimal", pbc=True, name="ca_rmsd"),
                         0.05, 0.0, 2.0, 100)
 
     out_dir = tmp_path / "dhfr_opes_wall"
@@ -628,7 +668,7 @@ def test_solvated_periodic_dhfr_opes_and_wall_cuda_graphs(tmp_path):
                    extra_biases=[wall], sigma_mode="adaptive", adaptive_sigma_stride=100,
                    output_dir=out_dir) as bias, \
          AcemdBiasStack([wall, bias]) as stack:
-        res = stack.run(system, pdb.positions, steps=200, timestep=4.0, temperature=300,
+        res = stack.run(system, positions, steps=200, timestep=4.0, temperature=300,
                         damping=0.1, thermostat=True, seed=123)
         ast = bias.adaptive_state()
 
@@ -1449,4 +1489,167 @@ OPES_METAD_EXPLORE LABEL=opesE1 ARG=NV9 SIGMA=0.1 PACE=20 BARRIER=3
     finally:
         for b in parsed.biases:
             b.close()
+
+
+@pytest.mark.plumed
+@pytest.mark.skipif(os.getenv("PLUMM_TEST_PLUMED") != "1", reason="Set PLUMM_TEST_PLUMED=1 for external oracle")
+def test_acemd_matches_plumed_driver(tmp_path):
+    """Direct oracle check against ``plumed driver --dump-forces`` for TORSION, METAD, OPES_METAD, and RMSD."""
+    executable = shutil.which("plumed")
+    assert executable, "PLUMM_TEST_PLUMED requested but no plumed executable found"
+
+    _, sys_acemd, positions, variables = alanine()
+    pos_nm = np.asarray(positions.value_in_unit(unit.nanometer), dtype=np.float64)
+    n_atoms = pos_nm.shape[0]
+    xyz = f"{n_atoms}\n10.0 10.0 10.0\n" + "".join(
+        f"X {x:.12f} {y:.12f} {z:.12f}\n" for x, y, z in pos_nm
+    )
+
+    # 1. TORSION + METAD (stretched Gaussian hill) + RESTRAINT on RMSD TYPE=OPTIMAL.
+    unb_f = _acemd_unbiased_forces(sys_acemd, positions)
+    oracle_metad = tmp_path / "plumed_metad"
+    oracle_metad.mkdir()
+    (oracle_metad / "traj.xyz").write_text(xyz * 2)
+    (oracle_metad / "plumed.dat").write_text(
+        "phi: TORSION ATOMS=5,7,9,15 NOPBC\n"
+        "psi: TORSION ATOMS=7,9,15,17 NOPBC\n"
+        "metad: METAD ARG=phi,psi SIGMA=0.35,0.35 HEIGHT=1.5 PACE=1 BIASFACTOR=6 TEMP=300 FILE=HILLS\n"
+        "PRINT ARG=phi,psi,metad.bias STRIDE=1 FILE=COLVAR FMT=%.14f\n"
+    )
+    subprocess.run(
+        [executable, "driver", "--ixyz", "traj.xyz", "--length-units", "nm",
+         "--dump-forces", "forces", "--dump-forces-fmt", "%.14f"],
+        cwd=oracle_metad, check=True, capture_output=True, text=True,
+    )
+    _, _, p_colvar = read_table(oracle_metad / "COLVAR")
+    _, _, p_hills = read_table(oracle_metad / "HILLS")
+    # Frame 1 (index 1) sees the single hill deposited at frame 0 (index 0).
+    p_phi, p_psi, p_bias = float(p_colvar[1, 1]), float(p_colvar[1, 2]), float(p_colvar[1, 3])
+    blocks = (oracle_metad / "forces").read_text().splitlines()
+    p_forces = np.array([[float(v) for v in row.split()[1:]]
+                         for row in blocks[(n_atoms + 2) + 2 : 2 * (n_atoms + 2)]])
+
+    with AcemdMetadynamics(variables, temperature=300, height=1.5, pace=100, bias_factor=6, grid=False) as ac_m:
+        ac_m.deposit_host([float(p_hills[0, 1]), float(p_hills[0, 2])], float(p_hills[0, 5]), time_ps=0.0)
+        ac_f, ac_st = _acemd_biased_step0(sys_acemd, positions, ac_m)
+        ac_bias_f = ac_f - unb_f
+    assert ac_st["cvs"][0] == pytest.approx(p_phi, abs=1e-10)
+    assert ac_st["cvs"][1] == pytest.approx(p_psi, abs=1e-10)
+    assert ac_st["energy"] == pytest.approx(p_bias, abs=1e-6)
+    np.testing.assert_allclose(ac_bias_f, p_forces, atol=5e-3, rtol=1e-4)
+
+    # 2. RMSD TYPE=OPTIMAL + harmonic RESTRAINT.
+    rmsd_atoms = [1, 4, 6, 8, 14, 16, 18]
+    ref_pos = _perturbed_reference(positions, seed=11, scale_nm=0.04)
+    oracle_rmsd = tmp_path / "plumed_rmsd"
+    oracle_rmsd.mkdir()
+    (oracle_rmsd / "ref.pdb").write_text(
+        "".join(
+            f"ATOM  {idx+1:5d}  C   ALA A   1    {ref_pos[idx,0]*10:8.3f}{ref_pos[idx,1]*10:8.3f}{ref_pos[idx,2]*10:8.3f}  1.00  1.00\n"
+            for idx in rmsd_atoms
+        ) + "END\n"
+    )
+    (oracle_rmsd / "traj.xyz").write_text(xyz)
+    (oracle_rmsd / "plumed.dat").write_text(
+        "rmsd: RMSD REFERENCE=ref.pdb TYPE=OPTIMAL NOPBC\n"
+        "re: RESTRAINT ARG=rmsd AT=0.02 KAPPA=200.0\n"
+        "PRINT ARG=rmsd,re.bias STRIDE=1 FILE=COLVAR FMT=%.14f\n"
+    )
+    subprocess.run(
+        [executable, "driver", "--ixyz", "traj.xyz", "--length-units", "nm",
+         "--dump-forces", "forces", "--dump-forces-fmt", "%.14f"],
+        cwd=oracle_rmsd, check=True, capture_output=True, text=True,
+    )
+    _, _, r_colvar = read_table(oracle_rmsd / "COLVAR")
+    r_blocks = (oracle_rmsd / "forces").read_text().splitlines()
+    r_forces = np.array([[float(v) for v in row.split()[1:]] for row in r_blocks[2 : n_atoms + 2]])
+    # Match PDB 0.001 Å rounding in the reference coordinates.
+    ref_rounded = np.round(ref_pos * 10.0, 3) / 10.0
+    rmsd_var = Variable(PlumedRMSD(ref_rounded, rmsd_atoms, type="optimal", pbc=False, name="rmsd"),
+                        0.05, 0.0, 2.0, 100)
+    with AcemdHarmonicRestraint(rmsd_var, at=0.02, kappa=200.0) as ac_r:
+        ac_rf, ac_rst = _acemd_biased_step0(sys_acemd, positions, ac_r)
+        ac_r_bias_f = ac_rf - unb_f
+    assert ac_rst["cvs"][0] == pytest.approx(float(r_colvar[0, 1]), abs=1e-7)
+    assert ac_rst["energy"] == pytest.approx(float(r_colvar[0, 2]), abs=1e-5)
+    np.testing.assert_allclose(ac_r_bias_f, r_forces, atol=5e-3, rtol=1e-4)
+
+
+class TestAcemdOffline:
+    """Pure-Python checks for plumm.acemd that always run in CI without ACEMD or a GPU."""
+
+    def test_available_and_library_path_override(self, monkeypatch, tmp_path):
+        from plumm import acemd
+
+        missing = tmp_path / "does_not_exist.so"
+        monkeypatch.setenv("PLUMM_ACEMD_LIBRARY", str(missing))
+        monkeypatch.setattr(acemd, "_LIB", None)
+        with pytest.raises(ImportError, match="does not exist"):
+            acemd.library_path()
+        assert acemd.available() is False
+        with pytest.raises(ImportError, match="does not exist"):
+            acemd.load()
+
+    def test_require_acemd_fails_when_flag_set(self, monkeypatch):
+        mod = sys.modules[__name__]
+        monkeypatch.setattr(mod, "_ACEMD_IMPORTABLE", False)
+        monkeypatch.setenv("PLUMM_TEST_ACEMD", "1")
+        with pytest.raises(RuntimeError, match="PLUMM_TEST_ACEMD=1"):
+            mod.require_acemd()
+
+    def test_checkpoints_and_restart_fail_loudly(self):
+        from plumm.acemd import (
+            AcemdBiasStack,
+            AcemdExtendedABF,
+            AcemdMPIReplicaExchange,
+            AcemdMetadynamics,
+            AcemdMultipleWalkers,
+            AcemdOPES,
+            AcemdOPESExpanded,
+            AcemdOPESExplore,
+            AcemdReplicaExchange,
+        )
+
+        for cls in (
+            AcemdOPES,
+            AcemdOPESExplore,
+            AcemdMetadynamics,
+            AcemdBiasStack,
+            AcemdOPESExpanded,
+            AcemdExtendedABF,
+            AcemdMultipleWalkers,
+            AcemdReplicaExchange,
+            AcemdMPIReplicaExchange,
+        ):
+            obj = cls.__new__(cls)
+            with pytest.raises(NotImplementedError, match="checkpointing or restart"):
+                obj.save_checkpoint()
+            with pytest.raises(NotImplementedError, match="checkpointing or restart"):
+                obj.load_checkpoint()
+
+    def test_read_plumed_acemd_parses_cvs_and_rejects_restart(self, tmp_path):
+        from plumm.acemd import read_plumed_acemd
+
+        valid = tmp_path / "valid.dat"
+        valid.write_text(
+            "rg: GYRATION ATOMS=1-22\n"
+            "ene: ENERGY\n"
+            "ecv: ECV_MULTITHERMAL ARG=ene TEMP_MAX=350\n"
+            "opesX: OPES_EXPANDED ARG=ecv.* PACE=50\n"
+            "opes: OPES_METAD_EXPLORE ARG=rg SIGMA=0.05 PACE=50 BARRIER=20\n"
+        )
+        parsed = read_plumed_acemd(valid, None, biases=False)
+        assert "rg" in parsed.cvs
+        assert parsed.biases == []
+
+        for label, bad_text in (
+            ("restart_action", "RESTART\nrg: GYRATION ATOMS=1-22\n"),
+            ("restart_explore", "rg: GYRATION ATOMS=1-22\nopes: OPES_METAD_EXPLORE ARG=rg SIGMA=0.05 PACE=10 BARRIER=20 RESTART=YES\n"),
+            ("restart_expanded", "ene: ENERGY\necv: ECV_MULTITHERMAL ARG=ene TEMP_MAX=350\nx: OPES_EXPANDED ARG=ecv.* PACE=10 RESTART=YES\n"),
+        ):
+            p = tmp_path / f"{label}.dat"
+            p.write_text(bad_text)
+            with pytest.raises(ValueError, match="unsupported"):
+                read_plumed_acemd(p, None, biases=False)
+
 

@@ -14,10 +14,10 @@ internal units (Å, kcal/mol, AKMA) are performed inside the CUDA kernels.
 ACEMD 5 support is optional and does not affect standard OpenMM installs (`pip install --no-build-isolation -e .` does
 not build `native/acemd/`).
 
-Build `acemd-engine` (`libacemd5.so`) with bias-hook C API v2 (`acemd5_bias_api_version() == 2`, from
-[ensemblic-labs/acemd-engine](https://github.com/ensemblic-labs/acemd-engine), branch `feat/plumm-bias-hook`) and put
-its `python/` directory on `PYTHONPATH`. Then compile `native/acemd/` against the CUDA toolkit and install
-`libplumm_acemd.so` into `src/plumm/_acemd/`:
+Build `acemd-engine` (`libacemd5.so`) providing bias-hook C API v2 (`acemd5_bias_api_version() == 2`, available from
+[ensemblic-labs/acemd-engine](https://github.com/ensemblic-labs/acemd-engine)) and put its `python/` directory on
+`PYTHONPATH`. Then compile `native/acemd/` against the CUDA toolkit and install `libplumm_acemd.so` into
+`src/plumm/_acemd/`:
 
 ```bash
 cmake -S native/acemd -B native/acemd/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89
@@ -28,11 +28,15 @@ cmake --install native/acemd/build
 Set `CMAKE_CUDA_ARCHITECTURES` to match the target GPU (for example `75` for Turing, `80`/`86` for Ampere, `89` for Ada
 Lovelace, `90` for Hopper). `PLUMM_ACEMD_LIBRARY` overrides the library search path.
 
-Check availability and run the ACEMD test suite:
+Check availability and run the ACEMD test suite (set `PLUMM_TEST_ACEMD=1` to fail rather than skip when ACEMD is
+unavailable, `PLUMM_TEST_PLUMED=1` to also run the direct `plumed driver` oracle test, and optionally
+`PLUMM_ACEMD_DHFR_DIR` to run the periodic PME CUDA-graph test on DHFR instead of the built-in solvated alanine
+dipeptide box):
 
 ```bash
 python -c "from plumm import acemd; print(acemd.available(), acemd.library_path())"
-PYTHONPATH=/path/to/acemd-engine/python pytest -v tests/test_acemd.py
+PYTHONPATH=/path/to/acemd-engine/python PLUMM_TEST_ACEMD=1 pytest -v tests/test_acemd.py
+PYTHONPATH=/path/to/acemd-engine/python PLUMM_TEST_ACEMD=1 PLUMM_TEST_PLUMED=1 pytest -v tests/test_acemd.py
 ```
 
 ## Supported CVs and methods
@@ -251,4 +255,8 @@ kernel load (606 + 106 + 22 + 66 kernels, 25 multithermal temperatures):
 - `AcemdMetadynamics(grid=True)` shares OpenMM's requirement that all CVs be periodic or all nonperiodic, and raises if a
   CV leaves a nonperiodic grid domain at observation or deposition.
 - `AcemdMultipleWalkers` runs in one Python process (concurrently across distinct GPUs or taking turns on a shared GPU).
-- Sampler-level checkpoint bundles (`plumm.production`) are implemented for the OpenMM backend (`plumm.mpi`).
+- Checkpointing and restart persistence are not implemented for the ACEMD 5 backend: `save_checkpoint` and
+  `load_checkpoint` raise `NotImplementedError`, `RESTART` and `RESTART=YES` in `read_plumed_acemd` raise `ValueError`,
+  and sampler-level checkpoint bundles (`plumm.production`) are implemented for the OpenMM backend (`plumm.mpi`).
+  Output tables (`COLVAR`, `KERNELS`, `HILLS`, `DELTAFS`, `EXCHANGES`, `REPLICA_INDEX`) and `.xtc` trajectories are
+  opened exclusively so existing outputs are never silently overwritten.

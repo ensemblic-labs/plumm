@@ -1575,8 +1575,185 @@ def test_acemd_matches_plumed_driver(tmp_path):
     np.testing.assert_allclose(ac_r_bias_f, r_forces, atol=5e-3, rtol=1e-4)
 
 
+def _openmm_reference_energy_and_forces(system, positions, box=None):
+    """Evaluate total potential energy (kJ/mol) and forces (kJ/mol/nm) on OpenMM Reference."""
+    sys_copy = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))
+    ctx = mm.Context(sys_copy, mm.VerletIntegrator(0.001 * unit.picosecond), mm.Platform.getPlatformByName("Reference"))
+    if box is not None:
+        ctx.setPeriodicBoxVectors(*box)
+    ctx.setPositions(positions)
+    st = ctx.getState(getEnergy=True, getForces=True)
+    e = st.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
+    frc = st.getForces(asNumpy=True).value_in_unit(unit.kilojoule_per_mole / unit.nanometer)
+    return e, frc
+
+
+def _relative_unconstrained_force_error(system, positions, f_test, f_ref):
+    """Relative RMS force error after projecting out constrained bond directions (matching rigid water / HBonds)."""
+    import scipy.sparse as sp
+    import scipy.sparse.linalg as spl
+
+    x = np.asarray(positions.value_in_unit(unit.nanometer), dtype=np.float64)
+    n = system.getNumParticles()
+    diff = (f_test - f_ref).ravel()
+    n_cons = system.getNumConstraints()
+    if n_cons:
+        rows, cols, vals = [], [], []
+        for k in range(n_cons):
+            i, j, _ = system.getConstraintParameters(k)
+            r = x[i] - x[j]
+            r /= np.linalg.norm(r)
+            for d in range(3):
+                rows.extend((k, k))
+                cols.extend((3 * i + d, 3 * j + d))
+                vals.extend((r[d], -r[d]))
+        g = sp.csr_matrix((vals, (rows, cols)), shape=(n_cons, 3 * n))
+        diff = diff - g.T @ spl.lsqr(g.T, diff, atol=1e-12, btol=1e-12, iter_lim=10000)[0]
+    return float(np.sqrt((diff.reshape(-1, 3) ** 2).sum(1).mean() / (f_ref ** 2).sum(1).mean()))
+
+
+def test_from_pdb_dodecahedron_hmr4fs_step0_parity_and_npt():
+    """from_pdb(..., box_shape='dodecahedron', timestep=0.004, hydrogen_mass=3.0) matches OpenMM in ACEMD and runs NPT."""
+    pytest.importorskip("pdbfixer")
+    from plumm.acemd import AcemdSimulation, _box_from_system
+    from plumm.prepare import from_pdb
+
+    chignolin = Path(__file__).resolve().parent / "data" / "1uao.pdb"
+    setup = from_pdb(chignolin, box_shape="dodecahedron", padding=0.9, ionic_strength=0.15,
+                     timestep=0.004, hydrogen_mass=3.0, barostat=True)
+    setup.minimize("CPU", tolerance=20.0, max_iterations=150)
+
+    diag, tilt = _box_from_system(setup.system)
+    assert tilt[0] == pytest.approx(0.0, abs=1e-10)
+    assert tilt[1] == pytest.approx(0.5 * diag[0], rel=1e-5)
+    assert tilt[2] == pytest.approx(0.5 * diag[1], rel=1e-5)
+
+    e_omm, f_omm = _openmm_reference_energy_and_forces(setup.system, setup.positions, setup.box)
+    with AcemdSimulation(setup.system, setup.positions, timestep=4.0, temperature=300.0,
+                         thermostat=False, barostat=False, deterministic=True) as sim0:
+        e_ac = sim0.potential_energy_kJ()
+        f_ac = sim0.forces() * KCAL_A_TO_KJ_NM
+    assert e_ac == pytest.approx(e_omm, rel=1e-3, abs=5.0)
+    assert _relative_unconstrained_force_error(setup.system, setup.positions, f_ac, f_omm) < 2e-3
+
+    # Verify periodic PlumedRMSD restraint parity in the triclinic dodecahedron box.
+    ca_atoms = [a.index for a in setup.topology.atoms() if a.name == "CA"]
+    ref_pos = _perturbed_reference(setup.positions, seed=19, scale_nm=0.04)
+    rmsd_var = Variable(PlumedRMSD(ref_pos, ca_atoms, type="optimal", pbc=True, name="ca_rmsd"),
+                        0.05, 0.0, 2.0, 100)
+    sys_b = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(setup.system))
+    HarmonicRestraint(sys_b, rmsd_var, center=0.02, k=200.0, backend="host")
+    e_b_omm, f_b_omm = _openmm_reference_energy_and_forces(sys_b, setup.positions, setup.box)
+    with AcemdHarmonicRestraint(rmsd_var, center=0.02, k=200.0, system=setup.system) as ac_r:
+        with AcemdSimulation(setup.system, setup.positions, biases=[ac_r], timestep=4.0, temperature=300.0,
+                             thermostat=False, barostat=False, deterministic=True) as sim_b:
+            e_b_ac = sim_b.potential_energy_kJ()
+            f_b_ac = sim_b.forces() * KCAL_A_TO_KJ_NM
+            st_r = ac_r.state()
+    assert st_r["energy_kJ"] == pytest.approx(e_b_omm - e_omm, rel=1e-4, abs=1e-3)
+    assert e_b_ac - e_ac == pytest.approx(e_b_omm - e_omm, rel=1e-4, abs=1e-2)
+    np.testing.assert_allclose(f_b_ac - f_ac, f_b_omm - f_omm, rtol=1e-3, atol=2e-2)
+
+    # 4 fs HMR NPT stability with isotropic triclinic box scaling.
+    with AcemdSimulation(setup.system, setup.positions, timestep=4.0, temperature=300.0,
+                         damping=1.0, thermostat=True, barostat=True, seed=42) as sim_npt:
+        sim_npt.step(250)  # 1.0 ps
+        st = sim_npt.state()
+        e_npt = sim_npt.potential_energy_kJ()
+    assert st["step"] == 250
+    assert math.isfinite(e_npt)
+    assert np.all(np.isfinite(st["positions"]))
+    assert st["tilt"][1] / st["box"][0] == pytest.approx(0.5, rel=1e-5)
+    assert st["tilt"][2] / st["box"][1] == pytest.approx(0.5, rel=1e-5)
+
+
+def test_from_pdb_cyclic_peptide_acemd_parity_and_npt(tmp_path):
+    """Head-to-tail macrocyclic peptide from_pdb() matches OpenMM step-0 energy/forces and runs 4 fs HMR NPT in ACEMD."""
+    pytest.importorskip("pdbfixer")
+    from plumm.acemd import AcemdSimulation
+    from plumm.prepare import from_pdb
+    from _prepare_fixtures import make_cyclic_peptide_pdb
+
+    pdb = make_cyclic_peptide_pdb(tmp_path / "cyclic.pdb")
+    setup = from_pdb(pdb, box_shape="dodecahedron", padding=0.9, ionic_strength=0.0,
+                     timestep=0.004, hydrogen_mass=3.0, barostat=True)
+    setup.minimize("CPU", tolerance=20.0, max_iterations=150)
+
+    e_omm, f_omm = _openmm_reference_energy_and_forces(setup.system, setup.positions, setup.box)
+    with AcemdSimulation(setup.system, setup.positions, timestep=4.0, temperature=300.0,
+                         thermostat=False, barostat=False, deterministic=True) as sim0:
+        e_ac = sim0.potential_energy_kJ()
+        f_ac = sim0.forces() * KCAL_A_TO_KJ_NM
+    assert e_ac == pytest.approx(e_omm, rel=1e-3, abs=5.0)
+    assert _relative_unconstrained_force_error(setup.system, setup.positions, f_ac, f_omm) < 2e-3
+
+    solute = [r for r in setup.topology.residues() if r.name not in ("HOH", "NA", "CL")]
+    c_last = next(a.index for a in solute[-1].atoms() if a.name == "C")
+    n_first = next(a.index for a in solute[0].atoms() if a.name == "N")
+
+    with AcemdSimulation(setup.system, setup.positions, timestep=4.0, temperature=300.0,
+                         damping=1.0, thermostat=True, barostat=True, seed=17) as sim_npt:
+        sim_npt.step(250)  # 1.0 ps
+        st = sim_npt.state()
+        e_npt = sim_npt.potential_energy_kJ()
+    assert math.isfinite(e_npt) and np.all(np.isfinite(st["positions"]))
+    pos_nm = st["positions"] * 0.1
+    assert np.linalg.norm(pos_nm[c_last] - pos_nm[n_first]) == pytest.approx(0.1335, abs=0.02)
+
+
+def test_from_pdb_zinc_coordination_acemd_parity_and_npt(tmp_path):
+    """Zn(II)-coordinated peptide with CYM, HID/HIE, and coordination restraints matches OpenMM and runs NPT in ACEMD."""
+    pytest.importorskip("pdbfixer")
+    from plumm.acemd import AcemdSimulation
+    from plumm.prepare import from_pdb
+    from _prepare_fixtures import make_zn_finger_pdb
+
+    pdb = make_zn_finger_pdb(tmp_path / "zn_finger.pdb")
+    setup = from_pdb(pdb, keep_heterogens=("ZN",), box_shape="dodecahedron", padding=0.9,
+                     ionic_strength=0.0, timestep=0.004, hydrogen_mass=3.0, barostat=True)
+    setup.minimize("CPU", tolerance=20.0, max_iterations=150)
+
+    e_omm, f_omm = _openmm_reference_energy_and_forces(setup.system, setup.positions, setup.box)
+    with AcemdSimulation(setup.system, setup.positions, timestep=4.0, temperature=300.0,
+                         thermostat=False, barostat=False, deterministic=True) as sim0:
+        e_ac = sim0.potential_energy_kJ()
+        f_ac = sim0.forces() * KCAL_A_TO_KJ_NM
+    assert e_ac == pytest.approx(e_omm, rel=1e-3, abs=5.0)
+    assert _relative_unconstrained_force_error(setup.system, setup.positions, f_ac, f_omm) < 2e-3
+
+    rf = next(f for f in setup.system.getForces() if f.getName() == "metal_coordination_restraints")
+    with AcemdSimulation(setup.system, setup.positions, timestep=4.0, temperature=300.0,
+                         damping=1.0, thermostat=True, barostat=True, seed=23) as sim_npt:
+        sim_npt.step(250)  # 1.0 ps
+        st = sim_npt.state()
+        e_npt = sim_npt.potential_energy_kJ()
+    assert math.isfinite(e_npt) and np.all(np.isfinite(st["positions"]))
+    pos_nm = st["positions"] * 0.1
+    for k in range(rf.getNumBonds()):
+        i, j, r0, _ = rf.getBondParameters(k)
+        assert np.linalg.norm(pos_nm[i] - pos_nm[j]) == pytest.approx(r0.value_in_unit(unit.nanometer), abs=0.12)
+
+
 class TestAcemdOffline:
     """Pure-Python checks for plumm.acemd that always run in CI without ACEMD or a GPU."""
+
+    def test_box_from_system_dodecahedron_tilt(self):
+        from plumm.acemd import _box_from_system
+
+        L = 4.0  # nm
+        system = mm.System()
+        system.setDefaultPeriodicBoxVectors(
+            mm.Vec3(L, 0.0, 0.0) * unit.nanometer,
+            mm.Vec3(0.0, L, 0.0) * unit.nanometer,
+            mm.Vec3(0.5 * L, 0.5 * L, math.sqrt(0.5) * L) * unit.nanometer,
+        )
+        # NonbondedForce with CutoffPeriodic makes system.usesPeriodicBoundaryConditions() True.
+        nb = mm.NonbondedForce()
+        nb.setNonbondedMethod(mm.NonbondedForce.CutoffPeriodic)
+        system.addForce(nb)
+        diag, tilt = _box_from_system(system)
+        np.testing.assert_allclose(diag, [40.0, 40.0, math.sqrt(0.5) * 40.0], rtol=1e-12)
+        np.testing.assert_allclose(tilt, [0.0, 20.0, 20.0], rtol=1e-12)
 
     def test_available_and_library_path_override(self, monkeypatch, tmp_path):
         from plumm import acemd

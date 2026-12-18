@@ -669,6 +669,10 @@ def run_acemd(system, positions, biases=(), *, box=None, box_tilt=None, steps=0,
     use_baro = (bool(rec.get("system_barostat", 0)) and bool(thermostat)) if barostat is None else bool(barostat)
     baro_p = (float(rec.get("system_barostat_pressure", 1.0)) if barostat_pressure is None
               else scalar(barostat_pressure, unit.bar))
+    if not use_baro:
+        rec.pop("system_barostat", None)
+        rec.pop("system_barostat_kind", None)
+        rec.pop("system_barostat_pressure", None)
     rec.update(run_settings({
         "run": int(steps),
         "minimize": int(minimize),
@@ -2269,6 +2273,10 @@ class AcemdSimulation:
         use_baro = (bool(records.get("system_barostat", 0)) and bool(thermostat)) if barostat is None else bool(barostat)
         baro_p = (float(records.get("system_barostat_pressure", 1.0)) if barostat_pressure is None
                   else scalar(barostat_pressure, unit.bar))
+        if not use_baro:
+            records.pop("system_barostat", None)
+            records.pop("system_barostat_kind", None)
+            records.pop("system_barostat_pressure", None)
         settings = {
             "run": 0,
             "timestep": self.timestep,

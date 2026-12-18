@@ -31,6 +31,7 @@ from .doctor import Doctor, Report, RunCheckError, check_checkpoint, check_run
 from .mpi import MPIReplicaExchange
 from . import provenance
 from .provenance import KnownBadCodeError, code_identity, missing_fixes
+from .replica_exchange import _resolve_trajectory_interval
 
 MANIFEST = "manifest.json"
 
@@ -100,14 +101,17 @@ def _examine(doctor, directory):
 
 
 def run(build, directory, *, steps, checkpoint_interval, temperature, exchange_interval, seed,
-        bias_order="consistent", comm=None, check=True, accept=(), stop_after=None, overrun=0, log=print):
+        bias_order="consistent", trajectory_interval=None, comm=None, check=True, accept=(),
+        stop_after=None, overrun=0, log=print):
     """Run replica exchange in ``directory`` to ``steps`` steps per replica, or resume it to there.
 
     ``build(rank, append)`` returns this rank's (Simulation, bias): the same Systems, biases and settings at
     every launch, with every output below ``directory`` (a bias's in ``directory``/rank) and reporters that
-    append when ``append``. ``temperature``, ``exchange_interval``, ``seed`` and ``bias_order`` are those of
-    MPIReplicaExchange and must not change between launches. A complete checkpoint (save_bundle) is written
-    every ``checkpoint_interval`` steps and at the end.
+    append when ``append``. ``temperature``, ``exchange_interval``, ``seed``, ``bias_order`` and
+    ``trajectory_interval`` are those of MPIReplicaExchange and must not change between launches (``None``
+    writes ``{rank}/trajectory.xtc`` every ``exchange_interval`` steps, skipping replicas that already have an
+    ``XTCReporter`` or ``DCDReporter``; pass a positive integer for a custom stride, or ``0``/``False`` to
+    disable). A complete checkpoint (save_bundle) is written every ``checkpoint_interval`` steps and at the end.
 
     ``check``: read the directory with the run doctor before a resume and after every checkpoint, and raise
     RunCheckError on an error (warnings go to ``log``). ``accept``: names of plumm.provenance.FIXES whose
@@ -126,9 +130,13 @@ def run(build, directory, *, steps, checkpoint_interval, temperature, exchange_i
         if isinstance(value, bool) or int(value) != value or value <= 0:
             raise ValueError(f"{name} must be a positive integer")
     base = Path(directory).resolve()
-    options = dict(temperature=temperature, exchange_interval=exchange_interval, seed=seed, bias_order=bias_order)
+    options = dict(temperature=temperature, exchange_interval=exchange_interval, seed=seed,
+                   bias_order=bias_order, trajectory_interval=trajectory_interval)
     settings = dict(replicas=size, temperature=float(temperature), exchange_interval=int(exchange_interval),
                     seed=int(seed), bias_order=bias_order)
+    if trajectory_interval is not None:
+        resolved_traj, _ = _resolve_trajectory_interval(trajectory_interval, int(exchange_interval))
+        settings["trajectory_interval"] = resolved_traj
     accept = set(accept)
 
     def prepare():

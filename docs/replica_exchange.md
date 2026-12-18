@@ -309,13 +309,33 @@ Aggregate ns/day:
 - **`REPLICA_INDEX`** records, after each attempt, which configuration (by
   starting replica) is in each replica. This is GROMACS demux's
   `replica_index.xvg`.
+- **Per-replica trajectories (`{rank}/trajectory.xtc`).** When `output_dir` is
+  set, `ReplicaExchange`, `MPIReplicaExchange`, and `plumm.production.run`
+  write a GROMACS `.xtc` trajectory for every replica in
+  `output_dir/{rank}/trajectory.xtc` by default, matching GROMACS + PLUMED
+  `-hrex`. Frames are recorded at step 0 and every `trajectory_interval` steps
+  (default: `exchange_interval`). Any positive integer is accepted; frames at
+  multiples of `exchange_interval` are recorded after any exchange at that
+  step so their timestamps and steps align with the post-swap permutation in
+  `REPLICA_INDEX`, while non-multiple strides also record intermediate frames
+  between exchanges that have no corresponding `REPLICA_INDEX` row. Choose a
+  multiple of `exchange_interval` when demultiplexing trajectories against
+  `REPLICA_INDEX`, or pass `0`/`False` to disable trajectory output. When
+  `trajectory_interval` is omitted, replicas that already carry an OpenMM
+  `XTCReporter` or `DCDReporter` keep their own reporter without duplication.
+  In `MPIReplicaExchange`, every rank's `trajectory.xtc` is automatically
+  registered with `save_bundle` and rolled back on restore.
 - **Statistics.** `acceptance` and `mean_probability` give the per-pair
   accepted fraction and the mean acceptance probability (GROMACS's "average
   probabilities").
 - **Checkpoints.** `save_checkpoint(paths, path)` writes each replica's
-  checkpoint (its bias's, or the Simulation's) and the exchange state.
-  `load_checkpoint` restores fresh replicas, checking the logs as the biases
-  do.
+  checkpoint (its bias's, or the Simulation's) and the exchange state,
+  recording SHA-256 digests of the exchange tables and any PLUMM-managed
+  `{rank}/trajectory.xtc` files. `load_checkpoint` restores fresh replicas,
+  failing loudly if `trajectory_interval`, the trajectory file set, or any
+  table or trajectory digest does not match the checkpoint (pass
+  `trajectory_interval=0` when resuming a checkpoint saved without
+  PLUMM-managed trajectories).
 
 ## Limits
 

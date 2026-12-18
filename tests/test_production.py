@@ -121,6 +121,8 @@ def test_a_directory_without_a_checkpoint_is_not_reused(tmp_path):
         production.run(None, tmp_path, **options)
     with pytest.raises(ValueError, match="steps must be a positive integer"):
         production.run(None, tmp_path/"new", **dict(options, steps=0))
+    with pytest.raises(ValueError, match="trajectory_interval"):
+        production.run(None, tmp_path/"new", **dict(options, trajectory_interval=True))
 
 
 def test_code_identity_names_the_fixes():

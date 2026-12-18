@@ -185,14 +185,15 @@ def run(out, case, plan, **options):
                                    for s in states]
 
 
-def tables(directory):
+def tables(directory, *, include_xtc=True):
+    excluded = {".zip"} if include_xtc else {".zip", ".xtc"}
     return sorted(str(path.relative_to(directory)) for path in directory.rglob("*")
-                  if path.is_file() and path.suffix != ".zip")
+                  if path.is_file() and path.suffix not in excluded)
 
 
-def assert_same_files(directory, reference):
-    names = tables(reference)
-    assert names and tables(directory) == names
+def assert_same_files(directory, reference, *, include_xtc=True):
+    names = tables(reference, include_xtc=include_xtc)
+    assert names and tables(directory, include_xtc=include_xtc) == names
     for name in names:
         assert (directory/name).read_bytes() == (reference/name).read_bytes(), name
 
@@ -243,13 +244,24 @@ def test_chunks_reporters_and_restarts_change_nothing(tmp_path, composition, bac
             np.testing.assert_array_equal(x, x0)
         return
     # A rebuilt Context continues the state, not the random numbers: what was written before the restart stays,
+    from openmm.app.internal.xtc_utils import read_xtc
     names = tables(tmp_path/"one")
     assert tables(tmp_path/"restart") == names
     for name in names:
         time = 40*0.005
-        assert rows_until(tmp_path/"restart"/name, time) == rows_until(tmp_path/"one"/name, time), name
-        assert (len((tmp_path/"restart"/name).read_text().splitlines())
-                == len((tmp_path/"one"/name).read_text().splitlines())), name
+        if name.endswith(".xtc"):
+            c_r, b_r, t_r, s_r = read_xtc(os.fsencode(tmp_path/"restart"/name))
+            c_o, b_o, t_o, s_o = read_xtc(os.fsencode(tmp_path/"one"/name))
+            assert len(s_r) == len(s_o), name
+            keep = t_o <= time + 1e-5
+            np.testing.assert_array_equal(s_r[keep], s_o[keep])
+            np.testing.assert_allclose(t_r[keep], t_o[keep], atol=1e-6)
+            np.testing.assert_array_equal(c_r[:, :, keep], c_o[:, :, keep])
+            np.testing.assert_array_equal(b_r[:, :, keep], b_o[:, :, keep])
+        else:
+            assert rows_until(tmp_path/"restart"/name, time) == rows_until(tmp_path/"one"/name, time), name
+            assert (len((tmp_path/"restart"/name).read_text().splitlines())
+                    == len((tmp_path/"one"/name).read_text().splitlines())), name
     # and the continuation is the same however it is chunked and reported.
     again_counts, again_final = run(tmp_path/"again", case, [23, 17, None, 4, 0, 36], reporter=True)
     assert again_counts == counts
@@ -269,7 +281,7 @@ def test_exchange_without_attempts_is_each_replica_alone(tmp_path, composition, 
         require_native()
     run(tmp_path/"alone", (composition, backend, barostat, False, "Reference"), [STEPS])
     run(tmp_path/"hrex", (composition, backend, barostat, True, "Reference"), [STEPS], interval=10*STEPS)
-    assert_same_files(tmp_path/"hrex"/"0", tmp_path/"alone")
+    assert_same_files(tmp_path/"hrex"/"0", tmp_path/"alone", include_xtc=False)
 
 
 @pytest.mark.parametrize("composition", COMPOSITIONS)
@@ -284,6 +296,10 @@ def test_the_order_of_two_replicas_does_not_matter(tmp_path, composition, backen
     run(tmp_path/"backward", case, [STEPS], names=("1", "0"))
     for name in tables(tmp_path/"forward"):
         if name in ("EXCHANGES", "REPLICA_INDEX"):
+            continue
+        if name.endswith("/trajectory.xtc"):
+            other = f"{1 - int(name.split('/')[0])}/trajectory.xtc"
+            assert (tmp_path/"backward"/other).read_bytes() == (tmp_path/"forward"/name).read_bytes(), name
             continue
         assert (tmp_path/"backward"/name).read_bytes() == (tmp_path/"forward"/name).read_bytes(), name
     _, _, forward = read_table(tmp_path/"forward"/"EXCHANGES")

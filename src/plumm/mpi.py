@@ -130,7 +130,7 @@ class MPIReplicaExchange(ReplicaExchange):
     """
 
     def __init__(self, simulation, bias=None, *, temperature, exchange_interval,
-                 seed=None, output_dir=None, bias_order="consistent", comm=None):
+                 seed=None, output_dir=None, bias_order="consistent", trajectory_interval=None, comm=None):
         if comm is None:
             from mpi4py import MPI
             comm = MPI.COMM_WORLD
@@ -145,7 +145,7 @@ class MPIReplicaExchange(ReplicaExchange):
         if seed is None:
             seed = self._call(0, lambda: int.from_bytes(os.urandom(8), "little") >> 1)
         self._setup([_ReplicaProxy(self, r) for r in range(comm.Get_size())],
-                    temperature, exchange_interval, seed, output_dir, bias_order)
+                    temperature, exchange_interval, seed, output_dir, bias_order, trajectory_interval)
 
     @classmethod
     def from_storage(cls, build, directory, *, comm=None, **options):
@@ -201,10 +201,37 @@ class MPIReplicaExchange(ReplicaExchange):
             raise RuntimeError(f"MPI propagation failed: {errors}")
 
     def _open_outputs(self, append):
-        self._call(0, lambda: super(MPIReplicaExchange, self)._open_outputs(append))
+        self._call(0, lambda: self._open_tables(append))
+        error = None
+        if self.output_dir is not None and self._trajectory_enabled[self.rank]:
+            path = self.output_dir/str(self.rank)/"trajectory.xtc"
+            try:
+                self.local.open_trajectory(str(path), append)
+                self.register_output(path)
+            except BaseException:
+                error = traceback.format_exc()
+        errors = self.comm.allgather(error)
+        if any(errors):
+            self._failed = True
+            raise RuntimeError(f"MPI trajectory setup failed: {errors}")
         # Parent step() opens outputs while the writer mapping is empty; mark it on every rank (rank 0 has
         # no writers without output_dir), or later step() calls would desynchronise the collectives.
         self._writers.setdefault("_mpi_initialized", None)
+
+    def _write_trajectories(self, step):
+        if not self._writes_trajectories:
+            return
+        error = None
+        if self._trajectory_enabled[self.rank]:
+            try:
+                self.local.write_trajectory(None)
+            except BaseException:
+                error = traceback.format_exc()
+        errors = self.comm.allgather(error)
+        if any(errors):
+            self._failed = True
+            raise RuntimeError(f"MPI trajectory write failed: {errors}")
+        self._last_trajectory = step
 
     def _time(self):
         return self.local.time()
@@ -223,15 +250,14 @@ class MPIReplicaExchange(ReplicaExchange):
         for replica, replica_path in zip(self._replicas, paths):
             replica.save(str(replica_path))
         # Parent metadata calls _current_step: all ranks participate.
-        import hashlib
         metadata = dict(version=1, n=len(self), temperature=self.temperature,
-                        exchange_interval=self.exchange_interval, seed=self.seed,
-                        bias_order=self.bias_order, step=step, configurations=self.configurations,
+                        exchange_interval=self.exchange_interval, trajectory_interval=self.trajectory_interval,
+                        seed=self.seed, bias_order=self.bias_order, step=step, configurations=self.configurations,
                         attempts=self.attempts, accepted=self.accepted,
-                        probability_sums=self.probability_sums, last_attempt=self._last_attempt)
+                        probability_sums=self.probability_sums, last_attempt=self._last_attempt,
+                        last_trajectory=self._last_trajectory)
         def write():
-            metadata['outputs'] = {name: hashlib.sha256(w.path.read_bytes()).hexdigest()
-                                   for name, w in self._writers.items() if w is not None}
+            metadata['outputs'] = self._output_digests()
             target = Path(path)
             target.parent.mkdir(parents=True, exist_ok=True)
             fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=target.name+'.')

@@ -216,7 +216,8 @@ def test_chunking_and_checkpoints_are_exact(tmp_path, platform_name):
         for a, b in zip(other_positions, positions):
             np.testing.assert_array_equal(a, b)
         assert other.configurations == one.configurations and other.accepted == one.accepted
-        for file in ("EXCHANGES", "REPLICA_INDEX", "replica1/KERNELS", "replica1/COLVAR"):
+        for file in ("EXCHANGES", "REPLICA_INDEX", "replica1/KERNELS", "replica1/COLVAR",
+                     "0/trajectory.xtc", "1/trajectory.xtc", "2/trajectory.xtc"):
             assert (tmp_path/name/file).read_bytes() == (tmp_path/"one"/file).read_bytes(), file
     assert sum(one.attempts) == 15 and 0 < sum(one.accepted) < 15
 
@@ -310,7 +311,8 @@ def test_processes_are_exact_on_reference(tmp_path):
         for a, b in zip(other_positions, positions):
             np.testing.assert_array_equal(a, b)
         assert other.configurations == one.configurations and other.accepted == one.accepted
-        for file in ("EXCHANGES", "REPLICA_INDEX", "replica1/KERNELS", "replica1/COLVAR"):
+        for file in ("EXCHANGES", "REPLICA_INDEX", "replica1/KERNELS", "replica1/COLVAR",
+                     "0/trajectory.xtc", "1/trajectory.xtc", "2/trajectory.xtc"):
             assert (tmp_path/name/file).read_bytes() == (tmp_path/"one"/file).read_bytes(), file
     assert sum(one.attempts) == 15 and 0 < sum(one.accepted) < 15
 
@@ -322,7 +324,8 @@ def test_processes_match_one_process_on_cuda(tmp_path):
     threads, thread_positions = run_hrex(tmp_path, "threads", [400], "CUDA")
     for a, b in zip(process_positions, thread_positions):
         np.testing.assert_array_equal(a, b)
-    for file in ("EXCHANGES", "REPLICA_INDEX", "replica1/KERNELS"):
+    for file in ("EXCHANGES", "REPLICA_INDEX", "replica1/KERNELS", "0/trajectory.xtc",
+                 "1/trajectory.xtc", "2/trajectory.xtc"):
         assert (tmp_path/"processes"/file).read_bytes() == (tmp_path/"threads"/file).read_bytes(), file
 
 
@@ -381,3 +384,181 @@ def test_reporters_do_not_process_held_steps(tmp_path, platform_name, kind):
     for plain, reported in zip(kernels, reported_kernels):
         assert len(np.unique(plain[:, 0])) == len(plain)  # one kernel per deposition time
         np.testing.assert_allclose(reported, plain, atol=1e-10, rtol=0)
+
+
+def test_default_per_replica_trajectories_and_demux_alignment(tmp_path):
+    """By default, HREX writes {rank}/trajectory.xtc for every replica aligned with post-swap REPLICA_INDEX."""
+    from openmm.app.internal.xtc_utils import read_xtc
+
+    starts = (0.41, 0.47, 0.52, 0.66)
+    simulations = []
+    for k, x in enumerate(starts):
+        system = pair_system(barrier=5.0*(k+1), mass=0)
+        if k in (1, 3):
+            HarmonicRestraint(system, distance(), 0.45+0.05*k, 800)
+        simulations.append(simulation(system, langevin=False, x=x))
+    out = tmp_path/"default"
+    with ReplicaExchange(simulations, temperature=300, exchange_interval=2, seed=42, output_dir=out) as hrex:
+        hrex.step(12)
+
+    _, _, index = read_table(out/"REPLICA_INDEX")
+    assert len(index) == 7  # steps 0, 2, 4, 6, 8, 10, 12
+    for rank in range(4):
+        traj = out/str(rank)/"trajectory.xtc"
+        assert traj.is_file()
+        coords, boxes, times, steps = read_xtc(os.fsencode(traj))
+        np.testing.assert_array_equal(steps, np.arange(0, 14, 2, dtype=np.int32))
+        np.testing.assert_allclose(times, steps*0.002, atol=1e-5)
+        np.testing.assert_array_equal(boxes, 0.0)
+        # Demux alignment: each frame at step s holds the post-swap configuration recorded in REPLICA_INDEX.
+        for frame_i in range(len(steps)):
+            cfg = int(index[frame_i, 2+rank])
+            assert coords[1, 0, frame_i] == pytest.approx(starts[cfg], abs=1e-3)
+
+    # Custom stride (both finer and coarser than exchange_interval), and disabling via 0 / False.
+    for tag, interval, expected_steps in (
+        ("finer", 1, [0, 1, 2, 3, 4]),
+        ("coarser", 4, [0, 4]),
+        ("zero", 0, None),
+        ("false", False, None),
+    ):
+        sims = [simulation(pair_system(), seed=10+k, x=0.4+0.1*k) for k in range(2)]
+        sub = tmp_path/tag
+        with ReplicaExchange(sims, temperature=300, exchange_interval=2, seed=5,
+                             output_dir=sub, trajectory_interval=interval) as hrex:
+            hrex.step(4)
+        for rank in range(2):
+            traj = sub/str(rank)/"trajectory.xtc"
+            if expected_steps is None:
+                assert not traj.exists()
+            else:
+                _, _, _, steps = read_xtc(os.fsencode(traj))
+                np.testing.assert_array_equal(steps, expected_steps)
+
+    # Checkpoint rejects mismatched trajectory_interval loudly.
+    sims_a = [simulation(pair_system(), seed=1+k, x=0.4+0.1*k) for k in range(2)]
+    sub_ckpt = tmp_path/"ckpt"
+    with ReplicaExchange(sims_a, temperature=300, exchange_interval=5, seed=1,
+                         output_dir=sub_ckpt, trajectory_interval=5) as hrex:
+        hrex.step(10)
+        paths = [tmp_path/f"r{k}.zip" for k in range(2)]
+        hrex.save_checkpoint(paths, tmp_path/"ex.zip")
+    sims_b = [simulation(pair_system(), seed=1+k, x=0.4+0.1*k) for k in range(2)]
+    with ReplicaExchange(sims_b, temperature=300, exchange_interval=5, seed=1,
+                         output_dir=sub_ckpt, trajectory_interval=10) as hrex:
+        with pytest.raises(ValueError, match="configuration does not match"):
+            hrex.load_checkpoint(paths, tmp_path/"ex.zip")
+
+
+def test_default_trajectories_skip_existing_reporter(tmp_path):
+    """When trajectory_interval is left at default, a replica with its own XTCReporter is not duplicated."""
+    from plumm.systems import alanine
+
+    sims = []
+    for k in range(2):
+        top, sys_, pos, _ = alanine()
+        sim = app.Simulation(top, sys_, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
+        sim.context.setPositions(pos)
+        sim.context.setVelocitiesToTemperature(300, 10+k)
+        if k == 0:
+            sim.reporters.append(app.XTCReporter(str(tmp_path/"custom-0.xtc"), 5))
+        sims.append(sim)
+    out = tmp_path/"run"
+    with ReplicaExchange(sims, temperature=300, exchange_interval=5, seed=1, output_dir=out) as hrex:
+        hrex.step(10)
+    assert (tmp_path/"custom-0.xtc").is_file()
+    assert not (out/"0"/"trajectory.xtc").exists()
+    assert (out/"1"/"trajectory.xtc").is_file()
+
+
+def test_checkpoint_validates_trajectories_and_legacy_checkpoints(tmp_path):
+    """Non-MPI load_checkpoint validates trajectory.xtc digests and rejects legacy/missing files loudly."""
+    import json
+    import zipfile
+
+    def make_sims():
+        return [simulation(pair_system(), seed=10+k, x=0.4+0.1*k) for k in range(2)]
+
+    # 1. Post-checkpoint trajectory frames (with EXCHANGES and REPLICA_INDEX untouched) fail loudly.
+    out = tmp_path/"overrun"
+    paths = [tmp_path/f"r{k}.zip" for k in range(2)]
+    ex_ckpt = tmp_path/"ex.zip"
+    with ReplicaExchange(make_sims(), temperature=300, exchange_interval=10, seed=1,
+                         output_dir=out, trajectory_interval=5) as hrex:
+        hrex.step(10)
+        hrex.save_checkpoint(paths, ex_ckpt)
+        # Step 5 more: writes frame 15 to {0,1}/trajectory.xtc without touching EXCHANGES or REPLICA_INDEX.
+        exchanges_before = (out/"EXCHANGES").read_bytes()
+        index_before = (out/"REPLICA_INDEX").read_bytes()
+        hrex.step(5)
+        assert (out/"EXCHANGES").read_bytes() == exchanges_before
+        assert (out/"REPLICA_INDEX").read_bytes() == index_before
+
+    with ReplicaExchange(make_sims(), temperature=300, exchange_interval=10, seed=1,
+                         output_dir=out, trajectory_interval=5) as hrex:
+        with pytest.raises(ValueError, match="Output logs differ from checkpoint"):
+            hrex.load_checkpoint(paths, ex_ckpt)
+
+    # 2. Missing trajectory file fails with ValueError (not bare FileNotFoundError).
+    out_missing = tmp_path/"missing"
+    paths_m = [tmp_path/f"rm{k}.zip" for k in range(2)]
+    ex_m = tmp_path/"exm.zip"
+    with ReplicaExchange(make_sims(), temperature=300, exchange_interval=5, seed=2, output_dir=out_missing) as hrex:
+        hrex.step(10)
+        hrex.save_checkpoint(paths_m, ex_m)
+    (out_missing/"0"/"trajectory.xtc").unlink()
+    with ReplicaExchange(make_sims(), temperature=300, exchange_interval=5, seed=2, output_dir=out_missing) as hrex:
+        with pytest.raises(ValueError, match="Output file missing"):
+            hrex.load_checkpoint(paths_m, ex_m)
+
+    # 3. Pre-trajectory checkpoint (no trajectory_interval or trajectory digests in exchange.json):
+    #    default trajectory_interval fails loudly with guidance; trajectory_interval=0 resumes cleanly.
+    out_legacy = tmp_path/"legacy"
+    paths_l = [tmp_path/f"rl{k}.zip" for k in range(2)]
+    ex_l = tmp_path/"exl.zip"
+    with ReplicaExchange(make_sims(), temperature=300, exchange_interval=5, seed=3,
+                         output_dir=out_legacy, trajectory_interval=0) as hrex:
+        hrex.step(10)
+        hrex.save_checkpoint(paths_l, ex_l)
+    with zipfile.ZipFile(ex_l) as archive:
+        meta = json.loads(archive.read("exchange.json"))
+    meta.pop("trajectory_interval", None)
+    meta.pop("last_trajectory", None)
+    with zipfile.ZipFile(ex_l, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("exchange.json", json.dumps(meta, sort_keys=True))
+
+    with ReplicaExchange(make_sims(), temperature=300, exchange_interval=5, seed=3, output_dir=out_legacy) as hrex:
+        with pytest.raises(ValueError, match="trajectory_interval=0"):
+            hrex.load_checkpoint(paths_l, ex_l)
+    with ReplicaExchange(make_sims(), temperature=300, exchange_interval=5, seed=3,
+                         output_dir=out_legacy, trajectory_interval=0) as hrex:
+        hrex.load_checkpoint(paths_l, ex_l)
+        hrex.step(10)
+        assert not (out_legacy/"0"/"trajectory.xtc").exists()
+
+    # 4. Mismatched per-replica trajectory set (custom reporter dropped on resume) fails loudly.
+    from plumm.systems import alanine
+
+    def make_ala_sims(with_custom):
+        sims = []
+        for k in range(2):
+            top, sys_, pos, _ = alanine()
+            sim = app.Simulation(top, sys_, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
+            sim.context.setPositions(pos)
+            sim.context.setVelocitiesToTemperature(300, 20+k)
+            if with_custom and k == 0:
+                sim.reporters.append(app.XTCReporter(str(tmp_path/"ala-custom-0.xtc"), 5))
+            sims.append(sim)
+        return sims
+
+    out_custom = tmp_path/"custom_ckpt"
+    paths_c = [tmp_path/f"rc{k}.zip" for k in range(2)]
+    ex_c = tmp_path/"exc.zip"
+    with ReplicaExchange(make_ala_sims(True), temperature=300, exchange_interval=5, seed=4,
+                         output_dir=out_custom) as hrex:
+        hrex.step(10)
+        hrex.save_checkpoint(paths_c, ex_c)
+    with ReplicaExchange(make_ala_sims(False), temperature=300, exchange_interval=5, seed=4,
+                         output_dir=out_custom) as hrex:
+        with pytest.raises(ValueError, match="trajectory configuration"):
+            hrex.load_checkpoint(paths_c, ex_c)

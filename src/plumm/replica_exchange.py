@@ -17,9 +17,27 @@ from openmm import unit
 
 from .abf import _MASK, _splitmix
 from ._restore import has_barostat, rebuild_context_from_state
-from .io import TableWriter
+from .io import TableWriter, XTCWriter
 from .variables import positive_int, scalar
 from .walkers import device_rings, finish
+
+
+def _resolve_trajectory_interval(trajectory_interval, exchange_interval):
+    """Return (interval, auto_skip_existing) for per-replica XTC trajectory output."""
+    if trajectory_interval is None:
+        return exchange_interval, True
+    if trajectory_interval is False or (not isinstance(trajectory_interval, bool) and trajectory_interval == 0):
+        return 0, False
+    return positive_int(trajectory_interval, "trajectory_interval"), False
+
+
+def _file_sha256(path):
+    """Streaming SHA-256 hex digest of a file (handles large XTC trajectories without reading them whole)."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        while chunk := stream.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _uniform(seed, attempt, pair):
@@ -43,11 +61,15 @@ class _LocalReplica:
             if getattr(bias, "_walkers", None) is not None:
                 raise ValueError("A replica bias cannot also belong to MultipleWalkers")
         self.simulation, self.bias = simulation, bias
+        self._trajectory = None
 
     def describe(self):
+        from openmm import app
         getter = getattr(self.simulation.integrator, "getTemperature", None)
+        has_traj = any(isinstance(r, (app.XTCReporter, app.DCDReporter)) for r in self.simulation.reporters)
         return dict(particles=self.simulation.system.getNumParticles(),
-                    temperature=None if getter is None else scalar(getter(), unit.kelvin))
+                    temperature=None if getter is None else scalar(getter(), unit.kelvin),
+                    has_trajectory_reporter=has_traj)
 
     def step_count(self):
         return self.simulation.currentStep
@@ -115,7 +137,26 @@ class _LocalReplica:
         else:
             self.bias.load_checkpoint(self.simulation, path)
 
+    def open_trajectory(self, path, append=False):
+        self._trajectory = XTCWriter(path, self.simulation.system.getNumParticles(), append=append)
+
+    def write_trajectory(self, state=None):
+        if self._trajectory is None:
+            return
+        periodic = self.simulation.system.usesPeriodicBoundaryConditions()
+        if state is None:
+            s = self.simulation.context.getState(getPositions=True)
+            positions = s.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
+            box = np.array(s.getPeriodicBoxVectors(asNumpy=True).value_in_unit(unit.nanometer)) if periodic else None
+        else:
+            positions = state["positions"]
+            box = state["box"] if periodic else None
+        self._trajectory.write(positions, box, self.time(), self.step_count())
+
     def close(self):
+        if self._trajectory is not None:
+            self._trajectory.close()
+            self._trajectory = None
         if self.bias is not None and hasattr(self.bias, "close"):
             self.bias.close()
 
@@ -175,7 +216,7 @@ class _ProcessReplica:
 
     def __getattr__(self, name):
         if name in ("step_count", "time", "advance", "release", "state", "set_configuration", "energy_at", "save",
-                    "load"):
+                    "load", "open_trajectory", "write_trajectory"):
             return lambda *args: self.call(name, *args)
         raise AttributeError(name)
 
@@ -237,12 +278,16 @@ class ReplicaExchange:
     instead, all concurrently (on one GPU, overlapping under CUDA MPS).
     Outputs in ``output_dir``:
     ``EXCHANGES`` (one row per attempted pair: time, step, replicas, delta,
-    probability, accepted) and ``REPLICA_INDEX`` (after each attempt, the
-    configuration in each replica, as GROMACS demux's replica_index.xvg).
+    probability, accepted), ``REPLICA_INDEX`` (after each attempt, the
+    configuration in each replica, as GROMACS demux's replica_index.xvg), and
+    per-replica compressed trajectories ``{rank}/trajectory.xtc`` for every
+    replica (controlled by ``trajectory_interval``; defaults to
+    ``exchange_interval``, skipping replicas that already have an OpenMM
+    ``XTCReporter`` or ``DCDReporter``; pass ``0`` or ``False`` to disable).
     """
 
     def __init__(self, simulations, biases=None, *, temperature, exchange_interval, seed=None, output_dir=None,
-                 concurrent=None, bias_order="consistent"):
+                 concurrent=None, bias_order="consistent", trajectory_interval=None):
         self.simulations = list(simulations)
         n = len(self.simulations)
         self.biases = [None]*n if biases is None else list(biases)
@@ -254,11 +299,11 @@ class ReplicaExchange:
             raise ValueError("concurrent must be None (by device), True or False")
         self.concurrent = concurrent
         self._setup([_LocalReplica(s, b) for s, b in zip(self.simulations, self.biases)], temperature,
-                    exchange_interval, seed, output_dir, bias_order)
+                    exchange_interval, seed, output_dir, bias_order, trajectory_interval)
 
     @classmethod
     def in_processes(cls, build, replicas, *, temperature, exchange_interval, seed=None, output_dir=None,
-                     start_method="spawn", bias_order="consistent"):
+                     start_method="spawn", bias_order="consistent", trajectory_interval=None):
         """Run each replica in its own worker process, built there by ``build(index)``.
 
         ``build`` must be picklable (a module-level function) and return the
@@ -266,9 +311,9 @@ class ReplicaExchange:
         integrate concurrently between attempts: on one GPU, CUDA MPS lets
         their kernels overlap (each process is one MPS client). Exchanges, the
         criterion and the outputs are those of ReplicaExchange; each worker
-        writes its bias's outputs and checkpoints itself. Errors in a worker
-        are raised here with its traceback. ``simulations`` and ``biases``
-        are None (they live in the workers).
+        writes its bias's outputs, trajectory and checkpoints itself. Errors
+        in a worker are raised here with its traceback. ``simulations`` and
+        ``biases`` are None (they live in the workers).
         """
         self = cls.__new__(cls)
         self.simulations = self.biases = None
@@ -278,14 +323,14 @@ class ReplicaExchange:
         try:
             for index in range(int(replicas)):
                 handles.append(_ProcessReplica(context, build, index))
-            self._setup(handles, temperature, exchange_interval, seed, output_dir, bias_order)
+            self._setup(handles, temperature, exchange_interval, seed, output_dir, bias_order, trajectory_interval)
         except BaseException:
             for handle in handles:
                 handle.close()
             raise
         return self
 
-    def _setup(self, replicas, temperature, exchange_interval, seed, output_dir, bias_order):
+    def _setup(self, replicas, temperature, exchange_interval, seed, output_dir, bias_order, trajectory_interval=None):
         if bias_order not in ("consistent", "plumed"):
             raise ValueError('bias_order must be "consistent" or "plumed"')
         self.bias_order = bias_order
@@ -304,16 +349,26 @@ class ReplicaExchange:
             if d["temperature"] is not None and abs(d["temperature"]-self.temperature) > 1e-9*self.temperature:
                 raise ValueError("Every integrator must use the replica-exchange temperature (Hamiltonian exchange)")
         self.exchange_interval = positive_int(exchange_interval, "exchange_interval")
+        self.trajectory_interval, self._trajectory_auto = _resolve_trajectory_interval(
+            trajectory_interval, self.exchange_interval)
         self.seed = int.from_bytes(os.urandom(8), "little") >> 1 if seed is None else int(seed)
         if not 0 <= self.seed < 2**63:
             raise ValueError("seed must be in [0, 2**63)")
         self.output_dir = None if output_dir is None else Path(output_dir)
+        self._trajectory_enabled = [
+            self.output_dir is not None and self.trajectory_interval > 0
+            and not (self._trajectory_auto and d.get("has_trajectory_reporter", False))
+            for d in descriptions
+        ]
+        self._writes_trajectories = any(self._trajectory_enabled)
         # configurations[i]: the configuration (by starting replica) now in replica i.
         self.configurations = list(range(n))
         self.attempts = [0]*(n-1)
         self.accepted = [0]*(n-1)
         self.probability_sums = [0.0]*(n-1)
         self._last_attempt = 0
+        self._last_trajectory = -1
+        self._cached_states = None
         self._writers = {}
         self._failed = False
         self._closed = False
@@ -344,16 +399,23 @@ class ReplicaExchange:
         current = self._current_step()
         if not self._writers:
             self._open_outputs(append=False)
-            if current == 0 and "REPLICA_INDEX" in self._writers:
-                self._writers["REPLICA_INDEX"].write([self._time(), 0, *self.configurations])
+            if current == 0:
+                if "REPLICA_INDEX" in self._writers:
+                    self._writers["REPLICA_INDEX"].write([self._time(), 0, *self.configurations])
+                self._write_trajectories(0)
         target = current+int(steps)
         while True:
             current = self._current_step()
             if current > 0 and current % self.exchange_interval == 0 and current > self._last_attempt:
                 self._attempt(current)
+            if (self._writes_trajectories and current > 0 and current % self.trajectory_interval == 0
+                    and current > self._last_trajectory):
+                self._write_trajectories(current)
             if current >= target:
                 break
             end = min(target, current+self.exchange_interval-current % self.exchange_interval)
+            if self._writes_trajectories:
+                end = min(end, current+self.trajectory_interval-current % self.trajectory_interval)
             self._advance(end-current, hold=end % self.exchange_interval == 0)
 
     def _current_step(self):
@@ -366,6 +428,7 @@ class ReplicaExchange:
         return self._replicas[0].time()
 
     def _advance(self, steps, hold=False):
+        self._cached_states = None
         errors = []
         if self.simulations is None:
             # Worker processes: start all, then wait for all.
@@ -448,6 +511,8 @@ class ReplicaExchange:
             if "EXCHANGES" in self._writers:
                 self._writers["EXCHANGES"].write([time, step, a, b, delta, probability, int(accept)])
         self._last_attempt = step
+        if self.simulations is not None and len(self.simulations) == len(self._replicas):
+            self._cached_states = (step, states)
         if "REPLICA_INDEX" in self._writers:
             self._writers["REPLICA_INDEX"].write([time, step, *self.configurations])
 
@@ -475,7 +540,7 @@ class ReplicaExchange:
         return {"EXCHANGES": ["time", "step", "replica_a", "replica_b", "delta", "probability", "accepted"],
                 "REPLICA_INDEX": ["time", "step", *(f"replica{i}" for i in range(n))]}
 
-    def _open_outputs(self, append):
+    def _open_tables(self, append):
         if self.output_dir is None:
             return
         for name, fields in self._schemas().items():
@@ -483,12 +548,56 @@ class ReplicaExchange:
                 raise FileExistsError(self.output_dir/name)
             self._writers[name] = TableWriter(self.output_dir/name, fields, append=append, fmt=" %.17g")
 
+    def _open_trajectories(self, append):
+        if self.output_dir is None or not self._writes_trajectories:
+            return
+        for rank, (replica, enabled) in enumerate(zip(self._replicas, self._trajectory_enabled)):
+            if enabled:
+                replica.open_trajectory(str(self.output_dir/str(rank)/"trajectory.xtc"), append)
+
+    def _open_outputs(self, append):
+        self._open_tables(append)
+        self._open_trajectories(append)
+
+    def _write_trajectories(self, step):
+        if not self._writes_trajectories:
+            return
+        cached = self._cached_states if self._cached_states is not None and self._cached_states[0] == step else None
+        self._cached_states = None
+        if self.simulations is None:
+            active = [r for r, enabled in zip(self._replicas, self._trajectory_enabled) if enabled]
+            for replica in active:
+                replica.send("write_trajectory", None)
+            errors = []
+            for replica in active:
+                try:
+                    replica._receive()
+                except BaseException as error:
+                    errors.append(error)
+            if errors:
+                self._failed = True
+                raise errors[0]
+        else:
+            for rank, (replica, enabled) in enumerate(zip(self._replicas, self._trajectory_enabled)):
+                if enabled:
+                    replica.write_trajectory(None if cached is None else cached[1][rank])
+        self._last_trajectory = step
+
+    def _output_digests(self):
+        digests = {name: _file_sha256(w.path) for name, w in self._writers.items() if w is not None}
+        if self.output_dir is not None and self._writers:
+            for rank, enabled in enumerate(self._trajectory_enabled):
+                if enabled:
+                    rel = f"{rank}/trajectory.xtc"
+                    digests[rel] = _file_sha256(self.output_dir/rel)
+        return digests
+
     def _metadata(self):
         return dict(version=1, n=len(self), temperature=self.temperature, exchange_interval=self.exchange_interval,
-                    seed=self.seed, bias_order=self.bias_order, step=self._current_step(), configurations=self.configurations,
-                    attempts=self.attempts, accepted=self.accepted, probability_sums=self.probability_sums,
-                    last_attempt=self._last_attempt,
-                    outputs={name: hashlib.sha256(w.path.read_bytes()).hexdigest() for name, w in self._writers.items()})
+                    trajectory_interval=self.trajectory_interval, seed=self.seed, bias_order=self.bias_order,
+                    step=self._current_step(), configurations=self.configurations, attempts=self.attempts,
+                    accepted=self.accepted, probability_sums=self.probability_sums, last_attempt=self._last_attempt,
+                    last_trajectory=self._last_trajectory, outputs=self._output_digests())
 
     def save_checkpoint(self, paths, path):
         """Write each replica's checkpoint to paths[i] (its bias's save_checkpoint, or the Simulation's) and
@@ -522,19 +631,39 @@ class ReplicaExchange:
         metadata.setdefault("bias_order", "consistent")
         if metadata["version"] != 1 or any(metadata[k] != v for k, v in expected.items()):
             raise ValueError("Checkpoint replica-exchange configuration does not match")
+        if "trajectory_interval" not in metadata:
+            if self._writes_trajectories:
+                raise ValueError(
+                    "Checkpoint was saved without per-replica trajectories; pass trajectory_interval=0 to resume it")
+        elif metadata["trajectory_interval"] != self.trajectory_interval:
+            raise ValueError("Checkpoint replica-exchange configuration does not match")
         for replica, replica_path in zip(self._replicas, paths):
             replica.load(str(replica_path))
         if self._current_step() != metadata["step"]:
             raise ValueError("Checkpoint step mismatch")
-        for name, digest in metadata["outputs"].items():
-            if self.output_dir is None or hashlib.sha256((self.output_dir/name).read_bytes()).hexdigest() != digest:
-                raise ValueError("Output logs differ from checkpoint; restore matching logs or use a new run")
         if bool(metadata["outputs"]) != (self.output_dir is not None):
             raise ValueError("Checkpoint and run must use the same output policy")
+        if self.output_dir is not None:
+            expected_outputs = set(self._schemas())
+            for rank, enabled in enumerate(self._trajectory_enabled):
+                if enabled:
+                    expected_outputs.add(f"{rank}/trajectory.xtc")
+            if set(metadata["outputs"]) != expected_outputs:
+                raise ValueError(
+                    "Checkpoint output files do not match this run's trajectory configuration; "
+                    "pass matching reporters and trajectory_interval")
+            for name, digest in metadata["outputs"].items():
+                output_path = self.output_dir/name
+                if not output_path.is_file():
+                    raise ValueError(f"Output file missing for checkpoint: {output_path}; "
+                                     "restore matching outputs or use a new run")
+                if _file_sha256(output_path) != digest:
+                    raise ValueError("Output logs differ from checkpoint; restore matching logs or use a new run")
         self.configurations = metadata["configurations"]
         self.attempts, self.accepted = metadata["attempts"], metadata["accepted"]
         self.probability_sums = metadata["probability_sums"]
         self._last_attempt = metadata["last_attempt"]
+        self._last_trajectory = metadata.get("last_trajectory", metadata["step"])
         self._open_outputs(append=True)
 
     def close(self):

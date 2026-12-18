@@ -57,6 +57,8 @@ def test_matches_in_process_replica_exchange(mpirun, tmp_path):
     for rank in range(2):
         np.testing.assert_array_equal(np.load(tmp_path/f"mpi.positions-{rank}.npy"), expected[rank])
         assert (tmp_path/"mpi"/str(rank)/"KERNELS").read_bytes() == (tmp_path/"serial"/str(rank)/"KERNELS").read_bytes()
+        assert (tmp_path/"mpi"/str(rank)/"trajectory.xtc").read_bytes() == (
+            tmp_path/"serial"/str(rank)/"trajectory.xtc").read_bytes()
 
 
 def test_steps_without_output_directory(mpirun):
@@ -152,3 +154,99 @@ def test_restore_falls_back_to_previous_valid_bundle(tmp_path, damage):
     assert run['step'] == 100
     assert (tmp_path / 'output').read_bytes() == b'abc'
     assert (current / 'run.json').stat().st_size > 0
+
+
+def test_mpi_default_trajectories_and_bundle_rollback(tmp_path):
+    """MPIReplicaExchange writes {rank}/trajectory.xtc for all ranks by default and rolls them back on restore."""
+    import threading
+    import openmm as mm
+    from openmm import app, unit
+    from openmm.app.internal.xtc_utils import read_xtc
+    from plumm.mpi import MPIReplicaExchange
+    from plumm.systems import alanine
+
+    class _Hub:
+        def __init__(self, size):
+            self.size = size
+            self.barrier = threading.Barrier(size)
+            self.bcast_val = None
+            self.gathered = [None] * size
+
+    class _Comm:
+        def __init__(self, hub, rank):
+            self.hub, self.rank = hub, rank
+
+        def Get_rank(self):
+            return self.rank
+
+        def Get_size(self):
+            return self.hub.size
+
+        def bcast(self, value, root=0):
+            if self.rank == root:
+                self.hub.bcast_val = value
+            self.hub.barrier.wait()
+            out = self.hub.bcast_val
+            self.hub.barrier.wait()
+            return out
+
+        def allgather(self, value):
+            self.hub.gathered[self.rank] = value
+            self.hub.barrier.wait()
+            out = list(self.hub.gathered)
+            self.hub.barrier.wait()
+            return out
+
+    def make_sim(rank):
+        top, system, pos, _ = alanine()
+        sim = app.Simulation(top, system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference"))
+        sim.context.setPositions(pos)
+        sim.context.setVelocitiesToTemperature(300 * unit.kelvin, 200 + rank)
+        return sim, None
+
+    def run_in_threads(fn):
+        hub = _Hub(2)
+        errors = []
+
+        def target(rank):
+            try:
+                fn(_Comm(hub, rank), rank)
+            except BaseException as exc:
+                errors.append((rank, exc))
+
+        threads = [threading.Thread(target=target, args=(r,)) for r in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if errors:
+            raise errors[0][1]
+
+    # Run 40 steps, checkpoint at 20, overrun to 40, then restore and extend to 40: trajectories match byte-for-byte.
+    out = tmp_path / "run"
+    expected = {}
+
+    def fresh(comm, rank):
+        sim, bias = make_sim(rank)
+        with MPIReplicaExchange(sim, bias, temperature=300, exchange_interval=10,
+                                seed=11, output_dir=out, comm=comm) as hrex:
+            hrex.step(20)
+            hrex.save_bundle(out)
+            hrex.step(20)
+            expected[rank] = (out / str(rank) / "trajectory.xtc").read_bytes()
+
+    run_in_threads(fresh)
+    for rank in range(2):
+        _, _, _, steps = read_xtc(os.fsencode(out / str(rank) / "trajectory.xtc"))
+        np.testing.assert_array_equal(steps, [0, 10, 20, 30, 40])
+
+    def resume(comm, rank):
+        with MPIReplicaExchange.from_storage(
+            lambda r, append=True: make_sim(r), out, comm=comm,
+            temperature=300, exchange_interval=10, seed=11,
+        ) as hrex:
+            hrex.extend(20)
+
+    run_in_threads(resume)
+    for rank in range(2):
+        assert (out / str(rank) / "trajectory.xtc").read_bytes() == expected[rank]
